@@ -6,6 +6,10 @@
 
 extern "C" {
 
+ECON_EXPORT int32_t econ_abi_version(void) {
+    return ECON_ABI_VERSION;
+}
+
 ECON_EXPORT double dot_f64(const double* a, const double* b, int32_t n) {
     return econ::dot(a, b, n);
 }
