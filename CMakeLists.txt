@@ -24,6 +24,7 @@ if(EMSCRIPTEN)
   target_link_options(econ_math PRIVATE
     -msimd128
     -sSTANDALONE_WASM=1
+    --no-entry
     -sINITIAL_MEMORY=1048576
     -sALLOW_MEMORY_GROWTH=1
     -sMAXIMUM_MEMORY=67108864
@@ -37,8 +38,4 @@ else()
   add_executable(test_econ ${CMAKE_SOURCE_DIR}/test_econ.cpp)
   target_link_libraries(test_econ PRIVATE econ_core)
   if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(test_econ PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
-    target_link_options(test_econ PRIVATE -fsanitize=address,undefined)
-  endif()
-  add_test(NAME econ_regression COMMAND test_econ)
-endif()
+    target
