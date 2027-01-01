@@ -2,15 +2,43 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-namespace {
+#if defined(__clang__) || defined(__GNUC__)
+  #define ECON_RESTRICT __restrict__
+#else
+  #define ECON_RESTRICT
+#endif
+
+// ============================================================================
+// econ_math.cpp — Structured C++17 Core (All 9 WASM Exports)
+//
+// Layers:
+//   1. econ::rng    — Deterministic Mulberry32 PRNG (explicit state, no globals)
+//   2. econ::linalg — Pure linear algebra & covariance kernels
+//   3. econ::mc     — Bank contagion & food security Monte Carlo engines
+//   4. extern "C"   — Thin C ABI export layer (100% signature-compatible)
+// ============================================================================
+
+namespace econ {
+
+inline constexpr std::size_t idx2d(int32_t r, int32_t c, int32_t stride) noexcept {
+    return static_cast<std::size_t>(r) * static_cast<std::size_t>(stride) +
+           static_cast<std::size_t>(c);
+}
+
+// ----------------------------------------------------------------------------
+// 1. Deterministic PRNG
+// ----------------------------------------------------------------------------
+namespace rng {
 
 struct Mulberry32 {
     uint32_t state;
-    explicit Mulberry32(uint32_t seed) : state(seed) {}
-    inline double next() {
+    explicit Mulberry32(uint32_t seed) noexcept : state(seed) {}
+
+    inline double next() noexcept {
         state = state + 0x6D2B79F5u;
         uint32_t t = (state ^ (state >> 15)) * (1u | state);
         t ^= t + (t ^ (t >> 7)) * (61u | t);
@@ -18,133 +46,475 @@ struct Mulberry32 {
     }
 };
 
-inline double bk_car_cached(double s_i, double e_i, double l_i, double lent_i) {
+} // namespace rng
+
+// ----------------------------------------------------------------------------
+// 2. Linear Algebra & Statistics Kernels
+// ----------------------------------------------------------------------------
+namespace linalg {
+
+constexpr int32_t kMaxLyapDim = 64;
+constexpr int32_t kDefaultLyapMaxIter = 30;
+constexpr double kDefaultLyapTol = 1e-9;
+constexpr double kDefaultLyapCap = 1e7;
+constexpr double kPivotMinAbs = 1e-12;
+
+inline double dot(const double* ECON_RESTRICT a,
+                  const double* ECON_RESTRICT b,
+                  int32_t n) noexcept {
+    if (!a || !b || n <= 0) return 0.0;
+    double sum = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+inline void mat_vec(const double* ECON_RESTRICT M,
+                    const double* ECON_RESTRICT v,
+                    int32_t rows,
+                    int32_t cols,
+                    double* ECON_RESTRICT out) noexcept {
+    if (!M || !v || !out || rows <= 0 || cols <= 0) return;
+    for (int32_t i = 0; i < rows; ++i) {
+        const double* row = M + idx2d(i, 0, cols);
+        double sum = 0.0;
+        for (int32_t j = 0; j < cols; ++j) {
+            sum += row[j] * v[j];
+        }
+        out[i] = sum;
+    }
+}
+
+// Cache-friendly i-p-j matrix multiplication: C = A * B
+inline void mat_mul(const double* ECON_RESTRICT A,
+                    const double* ECON_RESTRICT B,
+                    int32_t m,
+                    int32_t k,
+                    int32_t n,
+                    double* ECON_RESTRICT C) noexcept {
+    if (!A || !B || !C || m <= 0 || k <= 0 || n <= 0) return;
+    const std::size_t out_len =
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+    std::fill(C, C + out_len, 0.0);
+    for (int32_t i = 0; i < m; ++i) {
+        const double* a_row = A + idx2d(i, 0, k);
+        double* c_row = C + idx2d(i, 0, n);
+        for (int32_t p = 0; p < k; ++p) {
+            const double a = a_row[p];
+            if (a == 0.0) continue;
+            const double* b_row = B + idx2d(p, 0, n);
+            for (int32_t j = 0; j < n; ++j) {
+                c_row[j] += a * b_row[j];
+            }
+        }
+    }
+}
+
+// Cache-friendly transposed-left multiplication: C = A^T * B
+// A is (k x m), B is (k x n), C is (m x n).
+inline void mat_mul_trans_left(const double* ECON_RESTRICT A,
+                               const double* ECON_RESTRICT B,
+                               int32_t m,
+                               int32_t k,
+                               int32_t n,
+                               double* ECON_RESTRICT C) noexcept {
+    const std::size_t out_len =
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+    std::fill(C, C + out_len, 0.0);
+    for (int32_t p = 0; p < k; ++p) {
+        const double* a_row = A + idx2d(p, 0, m);
+        const double* b_row = B + idx2d(p, 0, n);
+        for (int32_t i = 0; i < m; ++i) {
+            const double a = a_row[i];
+            if (a == 0.0) continue;
+            double* c_row = C + idx2d(i, 0, n);
+            for (int32_t j = 0; j < n; ++j) {
+                c_row[j] += a * b_row[j];
+            }
+        }
+    }
+}
+
+inline void maha_dist_batch(const double* ECON_RESTRICT D,
+                            const double* ECON_RESTRICT Sinv,
+                            int32_t count,
+                            int32_t dim,
+                            double* ECON_RESTRICT out) noexcept {
+    if (!D || !Sinv || !out || count <= 0 || dim <= 0) return;
+    for (int32_t t = 0; t < count; ++t) {
+        const double* d = D + idx2d(t, 0, dim);
+        double q = 0.0;
+        for (int32_t i = 0; i < dim; ++i) {
+            const double* srow = Sinv + idx2d(i, 0, dim);
+            double r = 0.0;
+            for (int32_t j = 0; j < dim; ++j) {
+                r += srow[j] * d[j];
+            }
+            q += d[i] * r;
+        }
+        out[t] = (q > 0.0 && std::isfinite(q)) ? std::sqrt(q) : 0.0;
+    }
+}
+
+inline int32_t solve_linear(const double* ECON_RESTRICT M,
+                            const double* ECON_RESTRICT b,
+                            int32_t n,
+                            double* ECON_RESTRICT x,
+                            double* ECON_RESTRICT scratch) noexcept {
+    if (n <= 0 || !M || !b || !x || !scratch) return 0;
+
+    const int32_t w = n + 1;
+    double* a = scratch;
+    for (int32_t i = 0; i < n; ++i) {
+        const double* m_row = M + idx2d(i, 0, n);
+        double* a_row = a + idx2d(i, 0, w);
+        std::copy(m_row, m_row + n, a_row);
+        a_row[n] = b[i];
+    }
+
+    for (int32_t c = 0; c < n; ++c) {
+        int32_t p = c;
+        double mx = std::abs(a[idx2d(c, c, w)]);
+        for (int32_t r = c + 1; r < n; ++r) {
+            const double z = std::abs(a[idx2d(r, c, w)]);
+            if (z > mx) {
+                mx = z;
+                p = r;
+            }
+        }
+        if (!std::isfinite(mx) || mx < kPivotMinAbs) return 0;
+        if (p != c) {
+            double* row_c = a + idx2d(c, 0, w);
+            double* row_p = a + idx2d(p, 0, w);
+            for (int32_t j = c; j <= n; ++j) {
+                std::swap(row_c[j], row_p[j]);
+            }
+        }
+        const double* row_c = a + idx2d(c, 0, w);
+        const double piv = row_c[c];
+        for (int32_t r = 0; r < n; ++r) {
+            if (r == c) continue;
+            double* row_r = a + idx2d(r, 0, w);
+            const double f = row_r[c] / piv;
+            if (f == 0.0) continue;
+            row_r[c] = 0.0;
+            for (int32_t j = c + 1; j <= n; ++j) {
+                row_r[j] -= f * row_c[j];
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < n; ++i) {
+        const double xi = a[idx2d(i, n, w)] / a[idx2d(i, i, w)];
+        if (!std::isfinite(xi)) return 0;
+        x[i] = xi;
+    }
+    return 1;
+}
+
+inline double frobenius_norm(const double* ECON_RESTRICT M, std::size_t len) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < len; ++i) {
+        sum += M[i] * M[i];
+    }
+    return std::sqrt(sum);
+}
+
+inline int32_t solve_lyapunov(const double* ECON_RESTRICT A,
+                              int32_t n,
+                              int32_t maxIter,
+                              double tol,
+                              double cap,
+                              double* ECON_RESTRICT P,
+                              double* ECON_RESTRICT scratch) noexcept {
+    if (n <= 0 || n > kMaxLyapDim || !A || !P || !scratch) return 0;
+    if (maxIter <= 0) maxIter = kDefaultLyapMaxIter;
+    if (!(tol > 0.0)) tol = kDefaultLyapTol;
+    if (!(cap > 0.0)) cap = kDefaultLyapCap;
+
+    const std::size_t n2 =
+        static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
+    double* M = scratch;
+    double* Q = M + n2;
+    double* T = Q + n2;
+
+    std::fill(P, P + n2, 0.0);
+    for (int32_t i = 0; i < n; ++i) {
+        P[idx2d(i, i, n)] = 1.0;
+    }
+    std::copy(A, A + n2, M);
+
+    for (int32_t it = 0; it < maxIter; ++it) {
+        mat_mul(P, M, n, n, n, Q);
+        mat_mul_trans_left(M, Q, n, n, n, T);
+        for (std::size_t i = 0; i < n2; ++i) {
+            P[i] += T[i];
+        }
+
+        mat_mul(M, M, n, n, n, Q);
+        std::copy(Q, Q + n2, M);
+
+        const double mn = frobenius_norm(M, n2);
+        const double pn = frobenius_norm(P, n2);
+        if (!std::isfinite(mn) || !std::isfinite(pn) || pn > cap) return 0;
+        if (mn < tol) return 1;
+    }
+    return 0;
+}
+
+inline void covariance_matrix(const double* ECON_RESTRICT rows,
+                              int32_t n,
+                              int32_t d,
+                              double shrink,
+                              double floor_val,
+                              double scale,
+                              int32_t ddof,
+                              double* ECON_RESTRICT outS,
+                              double* ECON_RESTRICT mu) noexcept {
+    if (n <= 0 || d <= 0 || !rows || !outS || !mu) return;
+
+    std::fill(mu, mu + d, 0.0);
+    for (int32_t t = 0; t < n; ++t) {
+        const double* row = rows + idx2d(t, 0, d);
+        for (int32_t i = 0; i < d; ++i) {
+            mu[i] += row[i];
+        }
+    }
+    const double inv_n = 1.0 / static_cast<double>(n);
+    for (int32_t i = 0; i < d; ++i) {
+        mu[i] *= inv_n;
+    }
+
+    const double den = static_cast<double>(std::max<int32_t>(1, n - ddof));
+    const double f2 = floor_val * floor_val;
+    const double keep_offdiag = 1.0 - shrink;
+
+    for (int32_t i = 0; i < d; ++i) {
+        const double mu_i = mu[i];
+        for (int32_t j = i; j < d; ++j) {
+            const double mu_j = mu[j];
+            double v = 0.0;
+            for (int32_t t = 0; t < n; ++t) {
+                const double* row = rows + idx2d(t, 0, d);
+                v += (row[i] - mu_i) * (row[j] - mu_j);
+            }
+            v /= den;
+            v = scale * ((i == j) ? (v + f2) : (v * keep_offdiag));
+            outS[idx2d(i, j, d)] = v;
+            outS[idx2d(j, i, d)] = v;
+        }
+    }
+}
+
+} // namespace linalg
+
+// ----------------------------------------------------------------------------
+// 3. Monte Carlo Engines (Bank Contagion & Food Security)
+// ----------------------------------------------------------------------------
+namespace mc {
+
+constexpr int32_t kMaxBanks = 64;
+constexpr int32_t kSimMonths = 12;
+
+constexpr double kReserveReqRatio = 0.08;
+constexpr double kInterbankReserveBuf = 0.10;
+constexpr double kInterbankPanicCap = 0.40;
+constexpr double kFireSaleBaseCut = 0.04;
+constexpr double kFireSalePanicSlope = 0.20;
+constexpr double kFireSaleExternalityScale = 1.0 / 120000.0;
+constexpr double kPanicRunThreshold = 0.50;
+constexpr double kRunWithdrawRatio = 0.15;
+constexpr double kPanicDefaultAdd = 0.25;
+constexpr double kPanicDecay = 0.70;
+constexpr double kCriticalCar = 0.02;
+constexpr double kMonthlyNplDrift = 0.0015;
+constexpr double kMonthlyWriteoffRatio = 0.125;
+
+inline int32_t ctz64(uint64_t mask) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_ctzll(mask);
+#else
+    int32_t c = 0;
+    while ((mask & 1ULL) == 0ULL) {
+        mask >>= 1;
+        ++c;
+    }
+    return c;
+#endif
+}
+
+inline double car_cached(double s_i, double e_i, double l_i, double lent_i) noexcept {
     const double denom = std::max(1.0, l_i + 0.2 * lent_i + 0.1 * s_i);
     return e_i / denom;
 }
 
-inline void ensure_x_copy(const double* x_src, double* x_buf, int32_t nb,
-                          bool& x_dirty, const double*& x_ro) {
-    if (!x_dirty) {
-        std::memcpy(x_buf, x_src, static_cast<size_t>(nb * nb) * sizeof(double));
-        x_dirty = true;
-        x_ro = x_buf;
-    }
-}
+// Copy-on-write interbank exposure matrix view (eliminates unused x_ro parameter)
+struct InterbankMatrix {
+    const double* src;
+    double* buf;
+    int32_t nb;
+    bool dirty = false;
 
-inline void bk_liquidity_opt(
-    double* __restrict__ D, double* __restrict__ R, double* __restrict__ S,
-    double* __restrict__ E, const double* __restrict__ L,
-    const double* __restrict__ dead, double* __restrict__ lent,
-    const double* x_src, double* x_buf, bool& x_dirty, const double*& x_ro,
-    int32_t nb, int32_t i, double panic, double minCar, double lolrCar) {
-    double need = D[i] * 0.08 - R[i];
+    inline double* ensure_mutable() noexcept {
+        if (!dirty) {
+            const std::size_t bytes =
+                static_cast<std::size_t>(nb) * static_cast<std::size_t>(nb) * sizeof(double);
+            std::memcpy(buf, src, bytes);
+            dirty = true;
+        }
+        return buf;
+    }
+};
+
+struct BankStateView {
+    double* ECON_RESTRICT D;
+    double* ECON_RESTRICT R;
+    double* ECON_RESTRICT S;
+    double* ECON_RESTRICT E;
+    double* ECON_RESTRICT L;
+    double* ECON_RESTRICT bad;
+    double* ECON_RESTRICT dead;
+    double* ECON_RESTRICT risk;
+    double* ECON_RESTRICT lent;
+    int32_t nb;
+
+    inline double car(int32_t i) const noexcept {
+        return car_cached(S[i], E[i], L[i], lent[i]);
+    }
+};
+
+struct BankParams {
+    double shock;
+    double lgd;
+    double one_m_lgd;
+    double minCar;
+    double lolrCar;
+    double rebuild;
+};
+
+inline void bk_liquidity(BankStateView& st,
+                         InterbankMatrix& xmat,
+                         int32_t i,
+                         double panic,
+                         const BankParams& params) noexcept {
+    const int32_t nb = st.nb;
+    double need = st.D[i] * kReserveReqRatio - st.R[i];
     if (need <= 0.0) return;
 
-    if (panic < 0.4 && bk_car_cached(S[i], E[i], L[i], lent[i]) >= minCar) {
+    // 1. Interbank borrowing
+    if (panic < kInterbankPanicCap && st.car(i) >= params.minCar) {
         for (int32_t j = 0; j < nb && need > 0.0; ++j) {
-            if (j == i || dead[j] != 0.0) continue;
-            const double avail = std::max(0.0, R[j] - D[j] * 0.1);
+            if (j == i || st.dead[j] != 0.0) continue;
+            const double avail = std::max(0.0, st.R[j] - st.D[j] * kInterbankReserveBuf);
             if (avail <= 0.0) continue;
             const double q = std::min(need, avail);
-            R[j] -= q;
-            R[i] += q;
-            ensure_x_copy(x_src, x_buf, nb, x_dirty, x_ro);
-            x_buf[j * nb + i] += q;
-            lent[j] += q;
+            st.R[j] -= q;
+            st.R[i] += q;
+            double* xbuf = xmat.ensure_mutable();
+            xbuf[idx2d(j, i, nb)] += q;
+            st.lent[j] += q;
             need -= q;
         }
     }
 
-    if (need > 0.0 && S[i] > 0.0) {
-        const double cut = 0.04 + 0.2 * panic;
+    // 2. Security fire-sale with market externality haircut
+    if (need > 0.0 && st.S[i] > 0.0) {
+        const double cut = kFireSaleBaseCut + kFireSalePanicSlope * panic;
         const double inv = 1.0 / (1.0 - cut);
-        const double sell = std::min(S[i], need * inv);
-        S[i] -= sell;
-        R[i] += sell * (1.0 - cut);
-        E[i] -= sell * cut;
+        const double sell = std::min(st.S[i], need * inv);
+        st.S[i] -= sell;
+        st.R[i] += sell * (1.0 - cut);
+        st.E[i] -= sell * cut;
         need -= sell * (1.0 - cut);
-        const double hair = cut * sell * (1.0 / 120000.0);
+
+        const double hair = cut * sell * kFireSaleExternalityScale;
         for (int32_t j = 0; j < nb; ++j) {
-            if (j == i || dead[j] != 0.0) continue;
-            const double h = std::min(S[j], S[j] * hair);
-            S[j] -= h;
-            E[j] -= h;
+            if (j == i || st.dead[j] != 0.0) continue;
+            const double h = std::min(st.S[j], st.S[j] * hair);
+            st.S[j] -= h;
+            st.E[j] -= h;
         }
     }
 
-    if (need > 0.0 && bk_car_cached(S[i], E[i], L[i], lent[i]) >= lolrCar) {
-        R[i] += need;
-        D[i] += need;
+    // 3. Lender of last resort
+    if (need > 0.0 && st.car(i) >= params.lolrCar) {
+        st.R[i] += need;
+        st.D[i] += need;
     }
 }
 
-inline void bk_cascade_opt(
-    double* __restrict__ D, double* __restrict__ R, double* __restrict__ S,
-    double* __restrict__ E, const double* __restrict__ L,
-    double* __restrict__ dead, double* __restrict__ lent,
-    const double* x_src, double* x_buf, bool& x_dirty, const double*& x_ro,
-    int32_t nb, double& panic,
-    double lgd, double minCar, double lolrCar, double rebuild,
-    int32_t* __restrict__ queue, int32_t qhead, int32_t qtail,
-    uint64_t& failed_mask, int32_t& fCount) {
-    // Fast exit: 99%+ of months have zero failures in queue.
+inline void bk_cascade(BankStateView& st,
+                       InterbankMatrix& xmat,
+                       double& panic,
+                       const BankParams& params,
+                       int32_t* ECON_RESTRICT queue,
+                       int32_t qhead,
+                       int32_t qtail,
+                       uint64_t& failed_mask,
+                       int32_t& fCount) noexcept {
     if (qhead >= qtail) return;
+    const int32_t nb = st.nb;
 
     double total = 0.0;
-    for (int32_t i = 0; i < nb; ++i) total += std::max(0.0, D[i]);
+    for (int32_t i = 0; i < nb; ++i) {
+        total += std::max(0.0, st.D[i]);
+    }
     if (total < 1.0) total = 1.0;
 
     uint64_t queued_mask = 0;
-    for (int32_t k = qhead; k < qtail; ++k) queued_mask |= (1ULL << queue[k]);
+    for (int32_t k = qhead; k < qtail; ++k) {
+        queued_mask |= (1ULL << queue[k]);
+    }
 
     while (qhead < qtail) {
         const int32_t f = queue[qhead++];
-        queued_mask &= ~(1ULL << f);
-        if (dead[f] != 0.0) continue;
-        dead[f] = rebuild;
         const uint64_t fbit = 1ULL << f;
+        queued_mask &= ~fbit;
+        if (st.dead[f] != 0.0) continue;
+
+        st.dead[f] = params.rebuild;
         if (!(failed_mask & fbit)) {
             failed_mask |= fbit;
             ++fCount;
         }
-        panic = std::min(1.0, panic + 0.25 + D[f] / total);
+        panic = std::min(1.0, panic + kPanicDefaultAdd + st.D[f] / total);
 
-        ensure_x_copy(x_src, x_buf, nb, x_dirty, x_ro);
-        const double one_m_lgd = 1.0 - lgd;
+        double* xbuf = xmat.ensure_mutable();
         for (int32_t i = 0; i < nb; ++i) {
-            if (dead[i] != 0.0) continue;
-            const double l_if = x_buf[i * nb + f];
-            const double o_fi = x_buf[f * nb + i];
-            E[i] -= l_if * lgd;
-            R[i] += l_if * one_m_lgd;
-            R[i] -= o_fi;
-            x_buf[i * nb + f] = 0.0;
-            x_buf[f * nb + i] = 0.0;
+            if (st.dead[i] != 0.0) continue;
+            const double l_if = xbuf[idx2d(i, f, nb)];
+            const double o_fi = xbuf[idx2d(f, i, nb)];
+            st.E[i] -= l_if * params.lgd;
+            st.R[i] += l_if * params.one_m_lgd;
+            st.R[i] -= o_fi;
+            xbuf[idx2d(i, f, nb)] = 0.0;
+            xbuf[idx2d(f, i, nb)] = 0.0;
             if (l_if != 0.0) {
                 double s = 0.0;
-                const double* row = x_buf + i * nb;
-                for (int32_t j = 0; j < nb; ++j) s += row[j];
-                lent[i] = s;
+                const double* row = xbuf + idx2d(i, 0, nb);
+                for (int32_t j = 0; j < nb; ++j) {
+                    s += row[j];
+                }
+                st.lent[i] = s;
             }
         }
-        lent[f] = 0.0;
+        st.lent[f] = 0.0;
 
         for (int32_t i = 0; i < nb; ++i) {
-            if (dead[i] != 0.0) continue;
+            if (st.dead[i] != 0.0) continue;
             const uint64_t ibit = 1ULL << i;
             if (queued_mask & ibit) continue;
-            if (panic >= 0.5 && bk_car_cached(S[i], E[i], L[i], lent[i]) < minCar) {
-                const double out_amt = D[i] * 0.15;
-                D[i] -= out_amt;
-                R[i] -= out_amt;
+
+            if (panic >= kPanicRunThreshold && st.car(i) < params.minCar) {
+                const double out_amt = st.D[i] * kRunWithdrawRatio;
+                st.D[i] -= out_amt;
+                st.R[i] -= out_amt;
             }
-            if (D[i] * 0.08 > R[i]) {
-                bk_liquidity_opt(D, R, S, E, L, dead, lent,
-                                 x_src, x_buf, x_dirty, x_ro,
-                                 nb, i, panic, minCar, lolrCar);
+            if (st.D[i] * kReserveReqRatio > st.R[i]) {
+                bk_liquidity(st, xmat, i, panic, params);
             }
-            if (E[i] <= 0.0 || R[i] < 0.0 || bk_car_cached(S[i], E[i], L[i], lent[i]) < 0.02) {
+            if (st.E[i] <= 0.0 || st.R[i] < 0.0 || st.car(i) < kCriticalCar) {
                 queue[qtail++] = i;
                 queued_mask |= ibit;
             }
@@ -152,258 +522,97 @@ inline void bk_cascade_opt(
     }
 }
 
-} // namespace
-
-extern "C" {
-
-ECON_EXPORT double dot_f64(const double* a, const double* b, int32_t n) {
-    double s = 0.0;
-    for (int32_t i = 0; i < n; ++i) s += a[i] * b[i];
-    return s;
-}
-
-ECON_EXPORT void mat_vec_f64(
-    const double* M, const double* v, int32_t rows, int32_t cols, double* out) {
-    for (int32_t i = 0; i < rows; ++i) {
-        double s = 0.0;
-        const double* row = M + i * cols;
-        for (int32_t j = 0; j < cols; ++j) s += row[j] * v[j];
-        out[i] = s;
-    }
-}
-
-ECON_EXPORT void mat_mul_f64(
-    const double* A, const double* B, int32_t m, int32_t k, int32_t n, double* C) {
-    std::fill(C, C + m * n, 0.0);
-    for (int32_t i = 0; i < m; ++i) {
-        for (int32_t p = 0; p < k; ++p) {
-            const double a = A[i * k + p];
-            if (a == 0.0) continue;
-            const double* b_row = B + p * n;
-            double* c_row = C + i * n;
-            for (int32_t j = 0; j < n; ++j) c_row[j] += a * b_row[j];
-        }
-    }
-}
-
-ECON_EXPORT void maha_dist_batch_f64(
-    const double* D, const double* Sinv, int32_t count, int32_t dim, double* out) {
-    for (int32_t t = 0; t < count; ++t) {
-        double q = 0.0;
-        const double* d = D + t * dim;
-        for (int32_t i = 0; i < dim; ++i) {
-            double r = 0.0;
-            const double* srow = Sinv + i * dim;
-            for (int32_t j = 0; j < dim; ++j) r += srow[j] * d[j];
-            q += d[i] * r;
-        }
-        out[t] = (q > 0.0) ? std::sqrt(q) : 0.0;
-    }
-}
-
-ECON_EXPORT int32_t solve_f64(
-    const double* M, const double* b, int32_t n, double* x, double* scratch) {
-    if (n <= 0 || !M || !b || !x || !scratch) return 0;
-    const int32_t w = n + 1;
-    double* a = scratch;
-    for (int32_t i = 0; i < n; ++i) {
-        for (int32_t j = 0; j < n; ++j) a[i * w + j] = M[i * n + j];
-        a[i * w + n] = b[i];
-    }
-    for (int32_t c = 0; c < n; ++c) {
-        int32_t p = c;
-        double mx = std::abs(a[c * w + c]);
-        for (int32_t r = c + 1; r < n; ++r) {
-            const double z = std::abs(a[r * w + c]);
-            if (z > mx) { mx = z; p = r; }
-        }
-        if (!std::isfinite(mx) || mx < 1e-12) return 0;
-        if (p != c) {
-            for (int32_t j = c; j <= n; ++j) std::swap(a[c * w + j], a[p * w + j]);
-        }
-        const double piv = a[c * w + c];
-        for (int32_t r = 0; r < n; ++r) {
-            if (r == c) continue;
-            const double f = a[r * w + c] / piv;
-            for (int32_t j = c; j <= n; ++j) a[r * w + j] -= f * a[c * w + j];
-        }
-    }
-    for (int32_t i = 0; i < n; ++i) {
-        x[i] = a[i * w + n] / a[i * w + i];
-        if (!std::isfinite(x[i])) return 0;
-    }
-    return 1;
-}
-
-ECON_EXPORT int32_t lyap_f64(
-    const double* A, int32_t n, int32_t maxIter, double tol, double cap,
-    double* P, double* scratch) {
-    if (n <= 0 || n > 64 || !A || !P || !scratch) return 0;
-    if (maxIter <= 0) maxIter = 30;
-    if (!(tol > 0.0)) tol = 1e-9;
-    if (!(cap > 0.0)) cap = 1e7;
-
-    const int32_t n2 = n * n;
-    double* M = scratch;
-    double* Q = M + n2;
-    double* T = Q + n2;
-
-    std::fill(P, P + n2, 0.0);
-    for (int32_t i = 0; i < n; ++i) P[i * n + i] = 1.0;
-    std::copy(A, A + n2, M);
-
-    for (int32_t it = 0; it < maxIter; ++it) {
-        std::fill(Q, Q + n2, 0.0);
-        for (int32_t i = 0; i < n; ++i)
-            for (int32_t k = 0; k < n; ++k) {
-                const double pv = P[i * n + k];
-                if (pv == 0.0) continue;
-                for (int32_t j = 0; j < n; ++j) Q[i * n + j] += pv * M[k * n + j];
-            }
-        std::fill(T, T + n2, 0.0);
-        for (int32_t i = 0; i < n; ++i)
-            for (int32_t k = 0; k < n; ++k) {
-                const double mv = M[k * n + i];
-                if (mv == 0.0) continue;
-                for (int32_t j = 0; j < n; ++j) T[i * n + j] += mv * Q[k * n + j];
-            }
-        for (int32_t i = 0; i < n2; ++i) P[i] += T[i];
-
-        std::fill(Q, Q + n2, 0.0);
-        for (int32_t i = 0; i < n; ++i)
-            for (int32_t k = 0; k < n; ++k) {
-                const double mv = M[i * n + k];
-                if (mv == 0.0) continue;
-                for (int32_t j = 0; j < n; ++j) Q[i * n + j] += mv * M[k * n + j];
-            }
-        std::copy(Q, Q + n2, M);
-
-        double mn = 0.0, pn = 0.0;
-        for (int32_t i = 0; i < n2; ++i) {
-            mn += M[i] * M[i];
-            pn += P[i] * P[i];
-        }
-        mn = std::sqrt(mn);
-        pn = std::sqrt(pn);
-        if (!std::isfinite(mn) || !std::isfinite(pn) || pn > cap) return 0;
-        if (mn < tol) return 1;
-    }
-    return 0;
-}
-
-ECON_EXPORT void cov_matrix_f64(
-    const double* rows, int32_t n, int32_t d,
-    double shrink, double floor_val, double scale, int32_t ddof,
-    double* outS, double* mu) {
-    if (n <= 0 || d <= 0 || !rows || !outS || !mu) return;
-    std::fill(mu, mu + d, 0.0);
-    for (int32_t t = 0; t < n; ++t) {
-        const double* row = rows + t * d;
-        for (int32_t i = 0; i < d; ++i) mu[i] += row[i];
-    }
-    for (int32_t i = 0; i < d; ++i) mu[i] /= static_cast<double>(n);
-
-    const double den = static_cast<double>(std::max(1, n - ddof));
-    const double f2 = floor_val * floor_val;
-    for (int32_t i = 0; i < d; ++i) {
-        for (int32_t j = i; j < d; ++j) {
-            double v = 0.0;
-            for (int32_t t = 0; t < n; ++t) {
-                const double* row = rows + t * d;
-                v += (row[i] - mu[i]) * (row[j] - mu[j]);
-            }
-            v /= den;
-            v = scale * ((i == j) ? (v + f2) : (v * (1.0 - shrink)));
-            outS[i * d + j] = v;
-            outS[j * d + i] = v;
-        }
-    }
-}
-
-ECON_EXPORT void mc_bank_run(
-    int32_t nb, int32_t n, uint32_t seed, double panic0,
-    const double* f, const double* x, const double* p,
-    double* scratch, int32_t* out) {
-    if (!out || nb <= 0 || nb > 64 || !f || !x || !p || !scratch) return;
+inline void run_bank_mc(int32_t nb,
+                        int32_t n,
+                        uint32_t seed,
+                        double panic0,
+                        const double* f,
+                        const double* x,
+                        const double* p,
+                        double* scratch,
+                        int32_t* out) noexcept {
+    if (!out || nb <= 0 || nb > kMaxBanks || !f || !x || !p || !scratch) return;
     std::fill(out, out + 2 + nb, 0);
     if (n <= 0) return;
 
-    const double shock     = p[0];
-    const double lgd       = p[1];
-    const double one_m_lgd = 1.0 - lgd;
-    const double minCar    = p[2];
-    const double lolrCar   = p[3];
-    const double rebuild   = p[4];
-    const double d_nb      = static_cast<double>(nb);
+    const BankParams params{
+        p[0],          // shock
+        p[1],          // lgd
+        1.0 - p[1],    // one_m_lgd
+        p[2],          // minCar
+        p[3],          // lolrCar
+        p[4]           // rebuild
+    };
+    const double d_nb = static_cast<double>(nb);
 
-    // Precompute initial interbank lent row sums once for all n trials.
-    double lent0[64];
+    // Precompute initial interbank lent row sums once across all trials.
+    double lent0[kMaxBanks];
     for (int32_t i = 0; i < nb; ++i) {
         double s = 0.0;
-        const double* row = x + i * nb;
-        for (int32_t j = 0; j < nb; ++j) s += row[j];
+        const double* row = x + idx2d(i, 0, nb);
+        for (int32_t j = 0; j < nb; ++j) {
+            s += row[j];
+        }
         lent0[i] = s;
     }
 
-    double* __restrict__ D    = scratch;
-    double* __restrict__ R    = D + nb;
-    double* __restrict__ S    = R + nb;
-    double* __restrict__ E    = S + nb;
-    double* __restrict__ L    = E + nb;
-    double* __restrict__ bad  = L + nb;
-    double* __restrict__ dead = bad + nb;
-    double* __restrict__ risk = dead + nb;
-    double* __restrict__ Xbuf = risk + nb;
+    double* D    = scratch;
+    double* R    = D + nb;
+    double* S    = R + nb;
+    double* E    = S + nb;
+    double* L    = E + nb;
+    double* bad  = L + nb;
+    double* dead = bad + nb;
+    double* risk = dead + nb;
+    double* Xbuf = risk + nb;
 
-    const size_t f_bytes = static_cast<size_t>(8 * nb) * sizeof(double);
-    const size_t nb_bytes = static_cast<size_t>(nb) * sizeof(double);
+    const std::size_t f_bytes  = static_cast<std::size_t>(8) * static_cast<std::size_t>(nb) * sizeof(double);
+    const std::size_t nb_bytes = static_cast<std::size_t>(nb) * sizeof(double);
 
-    Mulberry32 rng(seed);
-    int32_t queue[64];
-    double lent[64];
+    rng::Mulberry32 prng(seed);
+    int32_t queue[kMaxBanks];
+    double lent[kMaxBanks];
 
     for (int32_t r = 0; r < n; ++r) {
         std::memcpy(D, f, f_bytes);
         std::memcpy(lent, lent0, nb_bytes);
 
-        bool x_dirty = false;
-        const double* x_ro = x;
+        BankStateView st{D, R, S, E, L, bad, dead, risk, lent, nb};
+        InterbankMatrix xmat{x, Xbuf, nb, false};
         uint64_t failed_mask = 0;
         double panic = panic0;
         int32_t fCount = 0;
 
-        for (int32_t m = 0; m < 12; ++m) {
-            if (rng.next() < shock) {
-                const int32_t idx = static_cast<int32_t>(rng.next() * d_nb);
-                if (dead[idx] == 0.0) {
-                    bad[idx] += L[idx] * (0.05 + rng.next() * 0.1);
+        for (int32_t m = 0; m < kSimMonths; ++m) {
+            if (prng.next() < params.shock) {
+                const int32_t idx = static_cast<int32_t>(prng.next() * d_nb);
+                if (st.dead[idx] == 0.0) {
+                    st.bad[idx] += st.L[idx] * (0.05 + prng.next() * 0.10);
                 }
             }
+
             int32_t qtail = 0;
             for (int32_t i = 0; i < nb; ++i) {
-                if (dead[i] != 0.0) continue;
-                bad[i] += L[i] * 0.0015 * risk[i];
-                const double off = bad[i] * 0.125;
-                bad[i] -= off;
-                L[i]   -= off;
-                E[i]   -= off * lgd;
-                R[i]   += off * one_m_lgd;
-                if (D[i] * 0.08 > R[i]) {
-                    bk_liquidity_opt(D, R, S, E, L, dead, lent,
-                                     x, Xbuf, x_dirty, x_ro,
-                                     nb, i, panic, minCar, lolrCar);
+                if (st.dead[i] != 0.0) continue;
+                st.bad[i] += st.L[i] * kMonthlyNplDrift * st.risk[i];
+                const double off = st.bad[i] * kMonthlyWriteoffRatio;
+                st.bad[i] -= off;
+                st.L[i]   -= off;
+                st.E[i]   -= off * params.lgd;
+                st.R[i]   += off * params.one_m_lgd;
+
+                if (st.D[i] * kReserveReqRatio > st.R[i]) {
+                    bk_liquidity(st, xmat, i, panic, params);
                 }
-                if (E[i] <= 0.0 || R[i] < 0.0 || bk_car_cached(S[i], E[i], L[i], lent[i]) < 0.02) {
+                if (st.E[i] <= 0.0 || st.R[i] < 0.0 || st.car(i) < kCriticalCar) {
                     queue[qtail++] = i;
                 }
             }
+
             if (qtail > 0) {
-                bk_cascade_opt(D, R, S, E, L, dead, lent,
-                               x, Xbuf, x_dirty, x_ro,
-                               nb, panic, lgd, minCar, lolrCar, rebuild,
-                               queue, 0, qtail, failed_mask, fCount);
+                bk_cascade(st, xmat, panic, params, queue, 0, qtail, failed_mask, fCount);
             }
-            panic *= 0.7;
+            panic *= kPanicDecay;
         }
 
         if (fCount > 0) {
@@ -411,7 +620,7 @@ ECON_EXPORT void mc_bank_run(
             if (fCount >= 3) out[1] += 1;
             uint64_t mask = failed_mask;
             while (mask) {
-                const int32_t idx = __builtin_ctzll(mask);
+                const int32_t idx = ctz64(mask);
                 out[2 + idx] += 1;
                 mask &= mask - 1;
             }
@@ -419,8 +628,10 @@ ECON_EXPORT void mc_bank_run(
     }
 }
 
-ECON_EXPORT void mc_food_run(
-    int32_t n, uint32_t seed, const double* p, double* out) {
+inline void run_food_mc(int32_t n,
+                        uint32_t seed,
+                        const double* p,
+                        double* out) noexcept {
     if (!out) return;
     out[0] = 0.0;
     out[1] = 0.0;
@@ -436,7 +647,7 @@ ECON_EXPORT void mc_food_run(
     const double fert   = p[7];
 
     const double base = yield0 / std::max(0.5, clim0);
-    Mulberry32 rng(seed);
+    rng::Mulberry32 prng(seed);
     double short_sum = 0.0;
     double price_sum = 0.0;
 
@@ -448,22 +659,24 @@ ECON_EXPORT void mc_food_run(
         double cut = cut0;
         int32_t hit = 0;
 
-        for (int32_t m = 0; m < 12; ++m) {
-            if (!bad && rng.next() < 0.01) {
+        for (int32_t m = 0; m < kSimMonths; ++m) {
+            if (!bad && prng.next() < 0.01) {
                 bad = 12;
-                cut = 0.08 + rng.next() * 0.15;
+                cut = 0.08 + prng.next() * 0.15;
             }
-            if (!ban && rng.next() < 0.008) {
-                ban = 8 + static_cast<int32_t>(rng.next() * 7.0);
+            if (!ban && prng.next() < 0.008) {
+                ban = 8 + static_cast<int32_t>(prng.next() * 7.0);
             }
             const double y = base * (bad ? (1.0 - cut) : 1.0);
             const double home = 0.4 * y;
-            const double buy = std::min(0.75 * (ban ? 0.6 : 1.0),
-                                        std::max(0.0, 1.0 - home) + std::max(0.0, 1.5 - stock) * 0.1);
+            const double buy = std::min(
+                0.75 * (ban ? 0.6 : 1.0),
+                std::max(0.0, 1.0 - home) + std::max(0.0, 1.5 - stock) * 0.1);
             stock += home + buy - 1.0;
             const double gap = std::max(0.0, -stock);
             if (gap > 0.0) hit = 1;
             stock = std::min(3.0, std::max(0.0, stock));
+
             const double y_clamped = std::min(1.3, std::max(0.5, y));
             const double target = 0.4 * (0.6 + 0.4 * fert) / y_clamped
                                 + 0.6 * (ban ? 1.45 : 1.0)
@@ -478,6 +691,64 @@ ECON_EXPORT void mc_food_run(
 
     out[0] = short_sum;
     out[1] = price_sum;
+}
+
+} // namespace mc
+
+} // namespace econ
+
+// ============================================================================
+// 4. Thin C ABI Export Layer (exact 9-function contract)
+// ============================================================================
+extern "C" {
+
+ECON_EXPORT double dot_f64(const double* a, const double* b, int32_t n) {
+    return econ::linalg::dot(a, b, n);
+}
+
+ECON_EXPORT void mat_vec_f64(
+    const double* M, const double* v, int32_t rows, int32_t cols, double* out) {
+    econ::linalg::mat_vec(M, v, rows, cols, out);
+}
+
+ECON_EXPORT void mat_mul_f64(
+    const double* A, const double* B, int32_t m, int32_t k, int32_t n, double* C) {
+    econ::linalg::mat_mul(A, B, m, k, n, C);
+}
+
+ECON_EXPORT void maha_dist_batch_f64(
+    const double* D, const double* Sinv, int32_t count, int32_t dim, double* out) {
+    econ::linalg::maha_dist_batch(D, Sinv, count, dim, out);
+}
+
+ECON_EXPORT int32_t solve_f64(
+    const double* M, const double* b, int32_t n, double* x, double* scratch) {
+    return econ::linalg::solve_linear(M, b, n, x, scratch);
+}
+
+ECON_EXPORT int32_t lyap_f64(
+    const double* A, int32_t n, int32_t maxIter, double tol, double cap,
+    double* P, double* scratch) {
+    return econ::linalg::solve_lyapunov(A, n, maxIter, tol, cap, P, scratch);
+}
+
+ECON_EXPORT void cov_matrix_f64(
+    const double* rows, int32_t n, int32_t d,
+    double shrink, double floor_val, double scale, int32_t ddof,
+    double* outS, double* mu) {
+    econ::linalg::covariance_matrix(rows, n, d, shrink, floor_val, scale, ddof, outS, mu);
+}
+
+ECON_EXPORT void mc_bank_run(
+    int32_t nb, int32_t n, uint32_t seed, double panic0,
+    const double* f, const double* x, const double* p,
+    double* scratch, int32_t* out) {
+    econ::mc::run_bank_mc(nb, n, seed, panic0, f, x, p, scratch, out);
+}
+
+ECON_EXPORT void mc_food_run(
+    int32_t n, uint32_t seed, const double* p, double* out) {
+    econ::mc::run_food_mc(n, seed, p, out);
 }
 
 } // extern "C"
