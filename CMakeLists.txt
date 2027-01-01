@@ -18,6 +18,7 @@ target_include_directories(econ_core PUBLIC "${CMAKE_SOURCE_DIR}")
 target_compile_options(econ_core PRIVATE -O3 -Wall -Wextra -Wpedantic)
 
 if(EMSCRIPTEN)
+  target_compile_options(econ_core PRIVATE -msimd128)
   add_executable(econ_math ${CMAKE_SOURCE_DIR}/wasm_exports.cpp)
   target_link_libraries(econ_math PRIVATE econ_core)
   target_compile_options(econ_math PRIVATE -msimd128)
