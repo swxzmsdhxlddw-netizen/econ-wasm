@@ -1,55 +1,41 @@
-name: Build & Verify WASM
-
+name: Build & Verify Econ WASM
 on:
   push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
 
-      - name: Install Emscripten
-        run: |
-          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
-          cd emsdk
-          ./emsdk install latest
-          ./emsdk activate latest
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.74
 
-      - name: Compile C++ to WASM
+      - name: Compile C++ to WASM (SIMD128 + Standalone)
         run: |
-          source emsdk/emsdk_env.sh
-          em++ -O3 -std=c++17 -msimd128 -fno-exceptions -fno-rtti \
-            econ_core.cpp \
-            -sSTANDALONE_WASM=1 \
-            -sEXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64","_lyap_f64","_cov_matrix_f64","_mc_bank_run","_mc_food_run"]' \
+          mkdir -p dist
+          em++ econ_math.cpp -I. -O3 -std=c++17 -fno-exceptions -fno-rtti -msimd128 \
+            -s STANDALONE_WASM=1 \
+            -s ALLOW_MEMORY_GROWTH=1 \
+            -s INITIAL_MEMORY=16777216 \
+            -s MAXIMUM_MEMORY=67108864 \
+            -s EXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64","_lyap_f64","_cov_matrix_f64","_mc_bank_run","_mc_food_run"]' \
             -Wl,--no-entry \
-            -Wl,--strip-all \
-            -o econ_core.wasm
-          base64 -w 0 econ_core.wasm > econ_core.wasm.b64
-          ls -lh econ_core.wasm econ_core.wasm.b64
+            -o dist/econ_math_core.wasm
+          ls -lh dist/econ_math_core.wasm
 
-      - name: Run automated WASM parity & zero-import checks
-        run: node scripts/verify-wasm.mjs econ_core.wasm
+      - name: Differential test (legacy vs new WASM)
+        run: node diff_wasm_vs_cpp.mjs --candidate dist/econ_math_core.wasm
 
-      - name: Auto-inject WASM into HTML (if index.html exists)
-        run: |
-          if [ -f index.html ]; then
-            node scripts/inject-wasm.mjs econ_core.wasm.b64 index.html dist-game.html
-          fi
-
-      - name: Upload WASM & bundled HTML artifact
+      - name: Upload built WASM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: econ-core-wasm
-          path: |
-            econ_core.wasm
-            econ_core.wasm.b64
-            dist-game.html
-          if-no-files-found: warn
+          name: econ_math_core_wasm
+          path: dist/econ_math_core.wasm
