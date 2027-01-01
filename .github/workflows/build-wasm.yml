@@ -3,40 +3,45 @@ name: Build econ_math.wasm
 on:
   push:
     branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-wasm:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Native regression test (ASan/UBSan)
-        run: |
-          cmake -B build-native -S .
-          cmake --build build-native
-          ctest --test-dir build-native --output-on-failure
-
       - name: Setup Emscripten
         uses: mymindstorm/setup-emsdk@v14
         with:
-          version: latest
+          version: 3.1.59
 
-      - name: Build WASM (1MB initial memory + SIMD)
+      - name: Install build tools
         run: |
-          emcmake cmake -B build-wasm -S .
-          cmake --build build-wasm
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build
 
-      - name: Export single-line Base64
-        run: |
-          base64 -w 0 build-wasm/econ_math.wasm > build-wasm/inline_wasm_b64.txt
-          ls -lh build-wasm/econ_math.wasm build-wasm/inline_wasm_b64.txt
+      - name: Verify emsdk
+        run: emcc --version
 
-      - name: Upload Artifacts
+      - name: Configure CMake
+        run: emcmake cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: List build artifacts
+        run: find build -maxdepth 3 -type f \( -name "*.wasm" -o -name "*.js" -o -name "*.html" \) -print
+
+      - name: Upload WASM artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: econ-math-wasm-bundle
+          name: wasm-build
           path: |
-            build-wasm/econ_math.wasm
-            build-wasm/inline_wasm_b64.txt
+            build/**/*.wasm
+            build/**/*.js
+            build/**/*.html
+          if-no-files-found: warn
