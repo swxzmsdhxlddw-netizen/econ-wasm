@@ -1,4 +1,4 @@
-name: Build WASM
+name: Build & Verify WASM
 
 on:
   push:
@@ -10,6 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Install Emscripten
         run: |
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git
@@ -20,23 +25,31 @@ jobs:
       - name: Compile C++ to WASM
         run: |
           source emsdk/emsdk_env.sh
-          CPP=$(ls *.cpp | head -n 1)
-          echo "Compiling: $CPP"
-          em++ -O3 -std=c++17 -msimd128 \
-            "$CPP" \
+          em++ -O3 -std=c++17 -msimd128 -fno-exceptions -fno-rtti \
+            econ_core.cpp \
             -sSTANDALONE_WASM=1 \
-            -sEXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64"]' \
-            --no-entry \
+            -sEXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64","_lyap_f64","_cov_matrix_f64","_mc_bank_run","_mc_food_run"]' \
             -Wl,--no-entry \
             -Wl,--strip-all \
-            -o econ_math.wasm
-          base64 -w 0 econ_math.wasm > econ_math.wasm.b64
-          ls -lh econ_math.wasm econ_math.wasm.b64
+            -o econ_core.wasm
+          base64 -w 0 econ_core.wasm > econ_core.wasm.b64
+          ls -lh econ_core.wasm econ_core.wasm.b64
 
-      - name: Upload WASM artifact
+      - name: Run automated WASM parity & zero-import checks
+        run: node scripts/verify-wasm.mjs econ_core.wasm
+
+      - name: Auto-inject WASM into HTML (if index.html exists)
+        run: |
+          if [ -f index.html ]; then
+            node scripts/inject-wasm.mjs econ_core.wasm.b64 index.html dist-game.html
+          fi
+
+      - name: Upload WASM & bundled HTML artifact
         uses: actions/upload-artifact@v4
         with:
-          name: econ-math-wasm
+          name: econ-core-wasm
           path: |
-            econ_math.wasm
-            econ_math.wasm.b64
+            econ_core.wasm
+            econ_core.wasm.b64
+            dist-game.html
+          if-no-files-found: warn
