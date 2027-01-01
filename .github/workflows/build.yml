@@ -1,0 +1,40 @@
+name: Build WASM
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install latest
+          ./emsdk activate latest
+
+      - name: Compile C++ to WASM
+        run: |
+          source emsdk/emsdk_env.sh
+          em++ -O3 -std=c++17 -msimd128 \
+            econ_math.cpp \
+            -sSTANDALONE_WASM=1 \
+            -sEXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64"]' \
+            --no-entry \
+            -Wl,--no-entry \
+            -Wl,--strip-all \
+            -o econ_math.wasm
+          base64 -w 0 econ_math.wasm > econ_math.wasm.b64
+          ls -lh econ_math.wasm econ_math.wasm.b64
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: econ-math-wasm
+          path: |
+            econ_math.wasm
+            econ_math.wasm.b64
