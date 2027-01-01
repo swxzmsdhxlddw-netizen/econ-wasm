@@ -20,8 +20,10 @@ jobs:
       - name: Compile C++ to WASM
         run: |
           source emsdk/emsdk_env.sh
+          CPP=$(ls *.cpp | head -n 1)
+          echo "Compiling: $CPP"
           em++ -O3 -std=c++17 -msimd128 \
-            econ_math.cpp \
+            "$CPP" \
             -sSTANDALONE_WASM=1 \
             -sEXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64"]' \
             --no-entry \
