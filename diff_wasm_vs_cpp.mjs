@@ -4,8 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, '..');
-const legacyPath = path.join(root, 'wasm', 'econ_math_legacy.wasm');
+const legacyPath = path.join(__dirname, 'econ_math_legacy.wasm');
 
 const args = process.argv.slice(2);
 const candIdx = args.indexOf('--candidate');
