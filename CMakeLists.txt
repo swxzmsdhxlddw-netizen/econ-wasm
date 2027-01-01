@@ -29,7 +29,7 @@ if(EMSCRIPTEN)
     -sALLOW_MEMORY_GROWTH=1
     -sMAXIMUM_MEMORY=67108864
     -sSTACK_SIZE=65536
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_dot_f64','_mat_vec_f64','_mat_mul_f64','_maha_dist_batch_f64','_solve_f64','_lyap_f64','_cov_matrix_f64','_mc_bank_run','_mc_food_run']"
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_econ_abi_version','_dot_f64','_mat_vec_f64','_mat_mul_f64','_maha_dist_batch_f64','_solve_f64','_lyap_f64','_cov_matrix_f64','_mc_bank_run','_mc_food_run']"
   )
   set_target_properties(econ_math PROPERTIES SUFFIX ".wasm")
 else()
