@@ -1,41 +1,42 @@
-name: Build & Verify Econ WASM
+name: Build econ_math.wasm
+
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build-and-test:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - uses: mymindstorm/setup-emsdk@v14
-        with:
-          version: 3.1.74
-
-      - name: Compile C++ to WASM (SIMD128 + Standalone)
+      - name: Native regression test (ASan/UBSan)
         run: |
-          mkdir -p dist
-          em++ econ_math.cpp -I. -O3 -std=c++17 -fno-exceptions -fno-rtti -msimd128 \
-            -s STANDALONE_WASM=1 \
-            -s ALLOW_MEMORY_GROWTH=1 \
-            -s INITIAL_MEMORY=16777216 \
-            -s MAXIMUM_MEMORY=67108864 \
-            -s EXPORTED_FUNCTIONS='["_malloc","_free","_dot_f64","_mat_vec_f64","_mat_mul_f64","_maha_dist_batch_f64","_solve_f64","_lyap_f64","_cov_matrix_f64","_mc_bank_run","_mc_food_run"]' \
-            -Wl,--no-entry \
-            -o dist/econ_math_core.wasm
-          ls -lh dist/econ_math_core.wasm
+          cmake -B build-native -S .
+          cmake --build build-native
+          ctest --test-dir build-native --output-on-failure
 
-      - name: Differential test (legacy vs new WASM)
-        run: node diff_wasm_vs_cpp.mjs --candidate dist/econ_math_core.wasm
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
 
-      - name: Upload built WASM artifact
+      - name: Build WASM (1MB initial memory + SIMD)
+        run: |
+          emcmake cmake -B build-wasm -S .
+          cmake --build build-wasm
+
+      - name: Export single-line Base64
+        run: |
+          base64 -w 0 build-wasm/econ_math.wasm > build-wasm/inline_wasm_b64.txt
+          ls -lh build-wasm/econ_math.wasm build-wasm/inline_wasm_b64.txt
+
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: econ_math_core_wasm
-          path: dist/econ_math_core.wasm
+          name: econ-math-wasm-bundle
+          path: |
+            build-wasm/econ_math.wasm
+            build-wasm/inline_wasm_b64.txt
