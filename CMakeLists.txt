@@ -51,7 +51,7 @@ if(EMSCRIPTEN)
         -sSTANDALONE_WASM=1
         -sALLOW_MEMORY_GROWTH=1
         -sINITIAL_MEMORY=16777216
-        -sEXPORTED_FUNCTIONS=['_econ_abi_version','_dot_f64','_mat_vec_f64','_mat_mul_f64','_maha_dist_batch_f64','_solve_f64','_lyap_f64','_cov_matrix_f64','_mc_bank_run','_mc_food_run','_mpc_solve_f64','_malloc','_free']
+        "-sEXPORTED_FUNCTIONS=['_econ_abi_version','_dot_f64','_mat_vec_f64','_mat_mul_f64','_maha_dist_batch_f64','_solve_f64','_lyap_f64','_cov_matrix_f64','_mc_bank_run','_mc_food_run','_mpc_solve_f64','_malloc','_free']"
     )
 
     set_target_properties(econ_math PROPERTIES
