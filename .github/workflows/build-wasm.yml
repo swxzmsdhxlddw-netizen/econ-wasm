@@ -6,7 +6,7 @@ on:
     paths:
       - 'CMakeLists.txt'
       - '*.h'
-      - '*.c'
+      - '*.hpp'
       - '*.cpp'
       - 'scripts/verify-wasm.mjs'
       - '.github/workflows/build-wasm.yml'
@@ -14,7 +14,7 @@ on:
     paths:
       - 'CMakeLists.txt'
       - '*.h'
-      - '*.c'
+      - '*.hpp'
       - '*.cpp'
       - 'scripts/verify-wasm.mjs'
       - '.github/workflows/build-wasm.yml'
