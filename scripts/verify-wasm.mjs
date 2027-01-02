@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 const wasmPath = process.argv[2] || 'build/econ_math.wasm';
-const EXPECTED_ABI_VERSION = Number(process.env.EXPECTED_ABI_VERSION || 1);
+const EXPECTED_ABI_VERSION = Number(process.env.EXPECTED_ABI_VERSION || 2);
 const MIN_SIMD_BYTES = Number(process.env.MIN_SIMD_BYTES || 80);
 const MAX_MATMUL_MS = Number(process.env.MAX_MATMUL_MS || 120);
 
@@ -19,6 +19,7 @@ const REQUIRED_EXPORTS = [
   'cov_matrix_f64',
   'mc_bank_run',
   'mc_food_run',
+  'mpc_solve_f64',
   'malloc',
   'free',
 ];
@@ -88,7 +89,7 @@ function withAlloc(byteLen, fn) {
   }
 }
 
-// 4. Functional sanity checks across all 9 kernels
+// 4. Functional sanity checks across all 10 kernels
 withAlloc(4096 * 8, (ptr) => {
   const base = ptr / 8;
 
@@ -98,13 +99,13 @@ withAlloc(4096 * 8, (ptr) => {
   const dot = ex.dot_f64(ptr, (base + 3) * 8, 3);
   assert(approx(dot, 32), `dot_f64 expected 32, got ${dot}`);
 
-  // mat_vec_f64: [[1,2],[3,4]] * [5,6] = [17,39]
+  // mat_vec_f64
   f64().set([1, 2, 3, 4], base);
   f64().set([5, 6], base + 4);
   ex.mat_vec_f64(ptr, (base + 4) * 8, 2, 2, (base + 6) * 8);
   assert(approx(f64()[base + 6], 17) && approx(f64()[base + 7], 39), 'mat_vec_f64 mismatch');
 
-  // mat_mul_f64: [[1,2],[3,4]] * [[2,0],[1,2]] = [[4,4],[10,8]]
+  // mat_mul_f64
   f64().set([1, 2, 3, 4], base);
   f64().set([2, 0, 1, 2], base + 4);
   ex.mat_mul_f64(ptr, (base + 4) * 8, 2, 2, 2, (base + 8) * 8);
@@ -114,7 +115,7 @@ withAlloc(4096 * 8, (ptr) => {
     `mat_mul_f64 mismatch: [${Array.from(mm)}]`
   );
 
-  // solve_f64: [[2,1],[1,3]] * x = [5,5] => x = [2,1]
+  // solve_f64
   f64().set([2, 1, 1, 3], base);
   f64().set([5, 5], base + 4);
   const okSolve = ex.solve_f64(ptr, (base + 4) * 8, 2, (base + 6) * 8, (base + 8) * 8);
@@ -127,12 +128,12 @@ withAlloc(4096 * 8, (ptr) => {
   const maha = f64()[base + 6];
   assert(Number.isFinite(maha) && maha > 0, `maha_dist_batch_f64 invalid: ${maha}`);
 
-  // lyap_f64: A = 0.5*I -> P = I + A P A^T = (4/3)*I
+  // lyap_f64
   f64().set([0.5, 0, 0, 0.5], base);
   const okLyap = ex.lyap_f64(ptr, 2, 128, 1e-10, 1e6, (base + 4) * 8, (base + 8) * 8);
   assert(okLyap === 1 && approx(f64()[base + 4], 4 / 3, 1e-6), `lyap_f64 mismatch: ${f64()[base + 4]}`);
 
-  // cov_matrix_f64: 3x2 rows
+  // cov_matrix_f64
   f64().set([1, 2, 2, 4, 3, 6], base);
   ex.cov_matrix_f64(ptr, 3, 2, 0.0, 0.0, 1.0, 1, (base + 6) * 8, (base + 10) * 8);
   assert(approx(f64()[base + 6], 1.0, 1e-6) && approx(f64()[base + 9], 4.0, 1e-6), 'cov_matrix_f64 mismatch');
@@ -144,13 +145,13 @@ withAlloc(4096 * 8, (ptr) => {
   const f1 = f64()[base + 9];
   assert(Number.isFinite(f0) && Number.isFinite(f1), `mc_food_run invalid: [${f0}, ${f1}]`);
 
-  // mc_bank_run: exact bridge layout
+  // mc_bank_run
   const nb = 4;
-  const fO = base;           // 8 * nb doubles: D,R,S,E,L,bad,dead,risk
-  const xO = fO + 8 * nb;    // nb * nb doubles: interbank exposure
-  const pO = xO + nb * nb;   // 5 doubles: shock,lgd,minCar,lolrCar,rebuild
-  const sO = pO + 8;         // scratch buffer
-  const oO = (sO + 512) * 2; // Int32Array index for 2 + nb outputs
+  const fO = base;
+  const xO = fO + 8 * nb;
+  const pO = xO + nb * nb;
+  const sO = pO + 8;
+  const oO = (sO + 512) * 2;
   f64().fill(0.0, fO, sO + 512);
   for (let i = 0; i < nb; i++) {
     f64()[fO + i] = 100.0;
@@ -171,6 +172,39 @@ withAlloc(4096 * 8, (ptr) => {
   assert(
     bankOut.length === 2 + nb && bankOut.every((v) => Number.isInteger(v) && v >= 0 && v <= 120),
     `mc_bank_run invalid: [${bankOut}]`
+  );
+
+  // mpc_solve_f64: H=12, blk=4 (nBlk=3)
+  const H = 12;
+  const blk = 4;
+  const nBlk = 3;
+  const mStateO = base;
+  const mPhaseO = mStateO + 9;
+  const mParamO = mPhaseO + H;
+  const mCostO = mParamO + 22;
+  const mSeqO = (mCostO + 2) * 2; // Int32Array index
+  // [pi, g, u, r, s, t, debt, L, d]
+  f64().set([0.025, 0.02, 0.05, 5.0, 80.0, 0.1, 10000.0, 40.0, 0.0], mStateO);
+  f64().fill(0.0, mPhaseO, mPhaseO + H);
+  // [oil, rev, t0, spread, tr, proc, debt_rule, gdp, disc, uN, uKeep, okun, gKeep, piTarget, gTarget, aS, aR, aT, kR, wPi, wU, wG]
+  f64().set([
+    70.0, 80.0, 0.1, 1.0, 0.0, 0.0, 0.0, 1000.0, 0.95,
+    0.05, 0.85, 0.5, 0.85, 0.025, 0.02,
+    0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+  ], mParamO);
+  const okMpc = ex.mpc_solve_f64(
+    H, blk,
+    mStateO * 8, mPhaseO * 8, mParamO * 8,
+    mSeqO * 4, mCostO * 8
+  );
+  const mpcSeq = Array.from(i32().subarray(mSeqO, mSeqO + nBlk));
+  const mpcCost = f64()[mCostO];
+  assert(
+    okMpc === 1 &&
+      mpcSeq.every((v) => Number.isInteger(v) && v >= 0 && v < 27) &&
+      Number.isFinite(mpcCost) &&
+      mpcCost >= 0,
+    `mpc_solve_f64 invalid: ok=${okMpc}, seq=[${mpcSeq}], cost=${mpcCost}`
   );
 });
 
