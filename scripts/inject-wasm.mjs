@@ -1,23 +1,44 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-const [wasmPath, htmlPath, outPath = htmlPath] = process.argv.slice(2);
-if (!wasmPath || !htmlPath) {
-  console.error('用法: node scripts/inline-wasm.mjs <econ_math.wasm> <input.html> [output.html]');
+const wasmPath = process.argv[2] || 'build/econ_math.wasm';
+const targetPath = process.argv[3];
+
+if (!targetPath) {
+  console.error('Usage: node scripts/inline-wasm.mjs <econ_math.wasm> <target.html|target.js>');
+  process.exit(1);
+}
+
+if (!fs.existsSync(wasmPath)) {
+  console.error(`WASM file not found: ${wasmPath}`);
+  process.exit(1);
+}
+
+if (!fs.existsSync(targetPath)) {
+  console.error(`Target file not found: ${targetPath}`);
   process.exit(1);
 }
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const b64 = wasmBytes.toString('base64');
-const sha = crypto.createHash('sha256').update(wasmBytes).digest('hex').slice(0, 16);
+const sha256 = crypto.createHash('sha256').update(wasmBytes).digest('hex').slice(0, 16);
 
-const html = fs.readFileSync(htmlPath, 'utf8');
-const re = /const INLINE_WASM_B64='([A-Za-z0-9+/=]+)';/;
-const hits = html.match(new RegExp(re.source, 'g')) || [];
-if (hits.length !== 1) {
-  throw new Error(`期望匹配 1 处 INLINE_WASM_B64，实际匹配 ${hits.length} 处`);
+let simdBytes = 0;
+for (let i = 0; i < wasmBytes.length; i++) {
+  if (wasmBytes[i] === 0xfd) simdBytes++;
 }
 
-const updated = html.replace(re, `const INLINE_WASM_B64='${b64}';`);
-fs.writeFileSync(outPath, updated, 'utf8');
-console.log(`已回填: ${outPath} | ${wasmBytes.length} B | b64=${b64.length} | sha256=${sha}`);
+const src = fs.readFileSync(targetPath, 'utf8');
+const pattern = /(INLINE_WASM_B64\s*=\s*['"])([^'"]+)(['"])/g;
+const matches = [...src.matchAll(pattern)];
+
+if (matches.length !== 1) {
+  console.error(`Expected exactly 1 INLINE_WASM_B64 assignment in ${targetPath}, found ${matches.length}`);
+  process.exit(1);
+}
+
+const updated = src.replace(pattern, `$1${b64}$3`);
+fs.writeFileSync(targetPath, updated, 'utf8');
+
+console.log(`Updated: ${targetPath}`);
+console.log(`WASM:    ${wasmBytes.length} B | b64: ${b64.length} chars | sha256: ${sha256} | 0xfd: ${simdBytes}`);
