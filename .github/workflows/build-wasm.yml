@@ -54,7 +54,7 @@ jobs:
 
       - name: Verify ABI, SIMD128, kernels & perf gate
         env:
-          EXPECTED_ABI_VERSION: '1'
+          EXPECTED_ABI_VERSION: '2'
           MIN_SIMD_BYTES: '80'
           MAX_MATMUL_MS: '120'
         run: node scripts/verify-wasm.mjs "${{ steps.find_wasm.outputs.path }}"
