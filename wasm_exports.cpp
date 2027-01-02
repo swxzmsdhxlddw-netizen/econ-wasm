@@ -5,11 +5,12 @@
 #include "mc_sim.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 
 namespace {
 
-inline double clamp_d(double v, double lo, double hi) {
+inline double mpc_clamp(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -20,114 +21,112 @@ struct MpcState {
 
 struct MpcEnv {
     double oil, rev, t0, spread;
-    bool tr, proc, debt_rule_on;
-    double gdp12, aS, aR, aT, kR, gKeep, uKeep, okun, uNatural;
+    bool tr, proc, debtRule;
+    double gdp, disc, target_pi, target_u, target_g;
+    double w_pi, w_u, w_g;
+    double aS, aR, aT, kR, gKeep, uKeep, okun;
+    const double* phase;
+    int32_t H;
 };
 
-inline void mpc_step_c(
-    MpcState& x, double a0, double a1, double a2,
-    const MpcEnv& e, const double* phase, int32_t H) {
-    x.r = clamp_d(x.r + a0, 0.5, 12.0);
-    x.s = clamp_d(x.s + a1, 40.0, 140.0);
-    x.t = clamp_d(x.t + a2, 0.05, 0.18);
+constexpr double kUNatural = 0.045;
+constexpr double kUKeepDefault = 0.78;
 
-    const double want = clamp_d(
+inline double pc_shift_of(double L) {
+    return -(1.0 - kUKeepDefault) * 0.0003 * (L - 40.0);
+}
+
+inline double unemp_step(double u, double g, double noise, double keep, double okun) {
+    const double ok = g < 0.0 ? 0.18 : 0.12;
+    return mpc_clamp(kUNatural + keep * (u - kUNatural) - okun * ok * g + noise, 0.02, 0.22);
+}
+
+inline void mpc_transmit(MpcState& x, const MpcEnv& env) {
+    x.g = mpc_clamp(x.g + env.aS * (x.s - 80.0) - env.aR * (x.r - 5.0) - env.aT * (x.t - 0.1), -0.12, 0.12);
+    x.pi = mpc_clamp(x.pi - env.kR * (x.r - 5.0), -0.02, 0.16);
+}
+
+inline void mpc_step(MpcState& x, double ar, double as, double at, const MpcEnv& env) {
+    x.r = mpc_clamp(x.r + ar, 0.5, 12.0);
+    x.s = mpc_clamp(x.s + as, 40.0, 140.0);
+    x.t = mpc_clamp(x.t + at, 0.05, 0.18);
+    const double want = mpc_clamp(
         5.0 + (x.pi - 0.025) * 22.0 + (x.g > 0.06 ? 0.35 : 0.0) - (x.g < -0.025 ? 0.55 : 0.0),
         0.5, 12.0);
-    x.pi = clamp_d(
-        x.pi + (e.oil - 70.0) * 0.000035 + (x.s - 80.0) * 0.000025 + 0.22 * (want - x.r) * 0.0008,
+    x.pi = mpc_clamp(
+        x.pi + (env.oil - 70.0) * 0.000035 + (x.s - 80.0) * 0.000025 + 0.22 * (want - x.r) * 0.0008,
         -0.02, 0.16);
-
-    const double ph = (x.k >= 0 && x.k < H) ? phase[x.k] : 0.0;
+    const double ph = (x.k >= 0 && x.k < env.H && env.phase) ? env.phase[x.k] : 0.0;
     x.k++;
-    x.g = clamp_d(x.g * e.gKeep + ph, -0.12, 0.12);
-
-    if (e.proc) {
-        x.L += (x.s * 0.5 - x.L) / 12.0;
-    }
-    const double pc_shift = e.proc ? (-(1.0 - e.uKeep) * 0.0003 * (x.L - 40.0)) : 0.0;
-    const double noise = x.d + pc_shift;
-    const double u_next = e.uNatural + e.uKeep * (x.u - e.uNatural)
-        - e.okun * (x.g < 0.0 ? 0.18 : 0.12) * x.g + noise;
-    x.u = clamp_d(u_next, 0.02, 0.22);
+    x.g = mpc_clamp(x.g * env.gKeep + ph, -0.12, 0.12);
+    if (env.proc) x.L += (x.s * 0.5 - x.L) / 12.0;
+    x.u = unemp_step(x.u, x.g, x.d + (env.proc ? pc_shift_of(x.L) : 0.0), env.uKeep, env.okun);
     x.d *= 0.85;
-
-    const double next_debt = x.debt * (1.0 + e.spread / 1200.0)
-        + x.s - e.rev * (0.5 + 0.5 * x.t / e.t0);
-    x.debt = next_debt > 0.0 ? next_debt : 0.0;
-
-    if (e.tr) {
-        x.g = clamp_d(
-            x.g + e.aS * (x.s - 80.0) - e.aR * (x.r - 5.0) - e.aT * (x.t - 0.1),
-            -0.12, 0.12);
-        x.pi = clamp_d(x.pi - e.kR * (x.r - 5.0), -0.02, 0.16);
-    }
+    const double denom = env.t0 != 0.0 ? env.t0 : 0.1;
+    const double nextDebt = x.debt * (1.0 + env.spread / 1200.0) + x.s - env.rev * (0.5 + 0.5 * x.t / denom);
+    x.debt = nextDebt > 0.0 ? nextDebt : 0.0;
+    if (env.tr) mpc_transmit(x, env);
 }
 
-inline double mpc_cost_c(
-    const MpcState& x, double a0, double a1, double a2,
-    const MpcEnv& e, const double* w) {
-    double d_pen = 0.0;
-    if (!e.debt_rule_on) {
-        const double over = x.debt - 20000.0;
-        d_pen = (over > 0.0 ? over : 0.0) / 5000.0;
-    } else {
-        const double over = x.debt / e.gdp12 - 1.5;
-        d_pen = 2.0 * (over > 0.0 ? over : 0.0);
-    }
-    const double pi_e = (x.pi - w[3]) * 100.0;
-    const double u_e = (x.u - w[4]) * 100.0;
-    const double g_e = (x.g - w[5]) * 100.0;
-    const double a0_e = a0 / 0.25;
-    return w[0] * pi_e * pi_e
-         + w[1] * u_e * u_e
-         + w[2] * g_e * g_e
-         + d_pen * d_pen
-         + 0.3 * (a0_e * a0_e) * 0.2
-         + 0.05 * (std::fabs(a1) / 4.0 + std::fabs(a2) / 0.005);
+inline double mpc_cost(const MpcState& x, double ar, double as, double at, const MpcEnv& env) {
+    const double d = !env.debtRule
+        ? ((x.debt > 20000.0 ? x.debt - 20000.0 : 0.0) / 5000.0)
+        : (2.0 * ((x.debt / (12.0 * (env.gdp > 1.0 ? env.gdp : 1.0)) > 1.5)
+            ? (x.debt / (12.0 * (env.gdp > 1.0 ? env.gdp : 1.0)) - 1.5)
+            : 0.0));
+    const double dpi = (x.pi - env.target_pi) * 100.0;
+    const double du = (x.u - env.target_u) * 100.0;
+    const double dg = (x.g - env.target_g) * 100.0;
+    const double dr = ar / 0.25;
+    return env.w_pi * dpi * dpi + env.w_u * du * du + env.w_g * dg * dg + d * d
+         + 0.3 * dr * dr * 0.2 + 0.05 * (std::fabs(as) / 4.0 + std::fabs(at) / 0.005);
 }
 
-struct MpcSearchCtx {
-    int32_t H;
-    int32_t blk;
-    int32_t n_blk;
-    int32_t n_acts;
-    const MpcEnv* env;
-    const double* phase;
+struct MpcAct { double r, s, t; };
+
+static constexpr MpcAct kMpcActs[27] = {
+    {-0.25, -4.0, -0.005}, {-0.25, -4.0, 0.0}, {-0.25, -4.0, 0.005},
+    {-0.25,  0.0, -0.005}, {-0.25,  0.0, 0.0}, {-0.25,  0.0, 0.005},
+    {-0.25,  4.0, -0.005}, {-0.25,  4.0, 0.0}, {-0.25,  4.0, 0.005},
+    { 0.0,  -4.0, -0.005}, { 0.0,  -4.0, 0.0}, { 0.0,  -4.0, 0.005},
+    { 0.0,   0.0, -0.005}, { 0.0,   0.0, 0.0}, { 0.0,   0.0, 0.005},
+    { 0.0,   4.0, -0.005}, { 0.0,   4.0, 0.0}, { 0.0,   4.0, 0.005},
+    { 0.25, -4.0, -0.005}, { 0.25, -4.0, 0.0}, { 0.25, -4.0, 0.005},
+    { 0.25,  0.0, -0.005}, { 0.25,  0.0, 0.0}, { 0.25,  0.0, 0.005},
+    { 0.25,  4.0, -0.005}, { 0.25,  4.0, 0.0}, { 0.25,  4.0, 0.005},
+};
+
+struct MpcSolver {
+    const MpcEnv& env;
     const double* discs;
-    const double* weights;
-    const double* acts;
-    MpcState pool[9];
-    int32_t cur[8];
-    int32_t best_seq[8];
+    int32_t blk;
+    int32_t nBlk;
+    int32_t curIdx[16];
+    int32_t bestIdx[16];
     double best;
     bool found;
 
-    void dfs(int32_t d, int32_t k, double cost) {
+    void dfs(int32_t d, int32_t k, double cost, const MpcState& x0) {
         if (cost >= best) return;
-        if (k >= H) {
+        if (k == env.H) {
             best = cost;
             found = true;
-            for (int32_t i = 0; i < n_blk; ++i) best_seq[i] = cur[i];
+            for (int32_t i = 0; i < nBlk; i++) bestIdx[i] = curIdx[i];
             return;
         }
-        const MpcState& x0 = pool[d];
-        MpcState& y = pool[d + 1];
-        const int32_t steps = (k + blk <= H) ? blk : (H - k);
-        for (int32_t idx = 0; idx < n_acts; ++idx) {
-            const double a0 = acts[idx * 3];
-            const double a1 = acts[idx * 3 + 1];
-            const double a2 = acts[idx * 3 + 2];
-            y = x0;
+        const int32_t steps = (k + blk <= env.H) ? blk : (env.H - k);
+        for (int32_t idx = 0; idx < 27; idx++) {
+            const MpcAct& a = kMpcActs[idx];
+            MpcState y = x0;
             double c = cost;
-            for (int32_t j = 0; j < steps; ++j) {
-                mpc_step_c(y, a0, a1, a2, *env, phase, H);
-                c += discs[k + j] * mpc_cost_c(y, a0, a1, a2, *env, weights);
+            for (int32_t j = 0; j < steps; j++) {
+                mpc_step(y, a.r, a.s, a.t, env);
+                c += discs[k + j] * mpc_cost(y, a.r, a.s, a.t, env);
                 if (c >= best) break;
             }
             if (c >= best || !std::isfinite(c)) continue;
-            cur[d] = idx;
-            dfs(d + 1, k + steps, c);
+            curIdx[d] = idx;
+            dfs(d + 1, k + steps, c, y);
         }
     }
 };
@@ -198,64 +197,70 @@ ECON_EXPORT void mc_food_run(
 
 ECON_EXPORT int32_t mpc_solve_f64(
     int32_t H, int32_t blk,
-    const double* x0, const double* env,
-    const double* phase, const double* discs,
-    const double* weights,
-    const double* acts, int32_t n_acts,
-    int32_t* out_best_idx, double* out_best_cost) {
-    if (!x0 || !env || !phase || !discs || !weights || !acts || !out_best_idx || !out_best_cost) {
+    const double* x0, const double* envRaw, const double* env2Raw, const double* phase,
+    double* outSeq, double* outCost) {
+    if (!x0 || !envRaw || !env2Raw || !outSeq || !outCost || H <= 0 || H > 64 || blk <= 0) {
         return 0;
     }
-    if (H <= 0 || H > 32 || blk <= 0 || n_acts <= 0) {
-        return 0;
+    const int32_t nBlk = (H + blk - 1) / blk;
+    if (nBlk <= 0 || nBlk > 16) return 0;
+
+    MpcEnv env{};
+    env.oil       = envRaw[0];
+    env.rev       = envRaw[1];
+    env.t0        = envRaw[2];
+    env.spread    = envRaw[3];
+    env.tr        = envRaw[4] != 0.0;
+    env.proc      = envRaw[5] != 0.0;
+    env.debtRule  = envRaw[6] != 0.0;
+    env.gdp       = envRaw[7];
+    env.disc      = envRaw[8];
+    env.target_pi = envRaw[9];
+    env.target_u  = envRaw[10];
+    env.target_g  = envRaw[11];
+    env.w_pi      = envRaw[12];
+    env.w_u       = envRaw[13];
+    env.w_g       = envRaw[14];
+    env.aS        = envRaw[15];
+    env.aR        = envRaw[16];
+    env.aT        = envRaw[17];
+    env.kR        = envRaw[18];
+    env.gKeep     = envRaw[19];
+    env.uKeep     = env2Raw[0];
+    env.okun      = env2Raw[1];
+    env.phase     = phase;
+    env.H         = H;
+
+    double discs[64];
+    double dpow = 1.0;
+    for (int32_t i = 0; i < H; i++) {
+        discs[i] = dpow;
+        dpow *= env.disc;
     }
-    const int32_t n_blk = (H + blk - 1) / blk;
-    if (n_blk > 8) return 0;
 
-    MpcEnv e{};
-    e.oil = env[0];
-    e.rev = env[1];
-    e.t0 = env[2] != 0.0 ? env[2] : 0.1;
-    e.spread = env[3];
-    e.tr = env[4] != 0.0;
-    e.proc = env[5] != 0.0;
-    e.debt_rule_on = env[6] != 0.0;
-    e.gdp12 = env[7] > 1.0 ? env[7] : 1.0;
-    e.aS = env[8];
-    e.aR = env[9];
-    e.aT = env[10];
-    e.kR = env[11];
-    e.gKeep = env[12];
-    e.uKeep = env[13];
-    e.okun = env[14];
-    e.uNatural = env[15];
-
-    MpcSearchCtx ctx{};
-    ctx.H = H;
-    ctx.blk = blk;
-    ctx.n_blk = n_blk;
-    ctx.n_acts = n_acts;
-    ctx.env = &e;
-    ctx.phase = phase;
-    ctx.discs = discs;
-    ctx.weights = weights;
-    ctx.acts = acts;
-    ctx.best = std::numeric_limits<double>::infinity();
-    ctx.found = false;
-
-    ctx.pool[0] = MpcState{
-        x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6], x0[7], x0[8],
-        static_cast<int32_t>(x0[9])
+    MpcState initState{
+        x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6], x0[7], x0[8], 0
     };
-    ctx.dfs(0, 0, 0.0);
 
-    if (!ctx.found) {
-        for (int32_t i = 0; i < n_blk; ++i) out_best_idx[i] = 0;
-        *out_best_cost = 0.0;
+    MpcSolver solver{env, discs, blk, nBlk, {}, {}, std::numeric_limits<double>::infinity(), false};
+    solver.dfs(0, 0, 0.0, initState);
+
+    if (!solver.found) {
+        for (int32_t i = 0; i < nBlk; i++) {
+            outSeq[i * 3 + 0] = 0.0;
+            outSeq[i * 3 + 1] = 0.0;
+            outSeq[i * 3 + 2] = 0.0;
+        }
+        *outCost = 0.0;
         return 0;
     }
-    for (int32_t i = 0; i < n_blk; ++i) out_best_idx[i] = ctx.best_seq[i];
-    *out_best_cost = ctx.best;
+    for (int32_t i = 0; i < nBlk; i++) {
+        const MpcAct& a = kMpcActs[solver.bestIdx[i]];
+        outSeq[i * 3 + 0] = a.r;
+        outSeq[i * 3 + 1] = a.s;
+        outSeq[i * 3 + 2] = a.t;
+    }
+    *outCost = solver.best;
     return 1;
 }
 
