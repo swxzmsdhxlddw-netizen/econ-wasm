@@ -1,9 +1,21 @@
-name: Build econ_math.wasm
+name: Build & Verify WASM
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+    paths:
+      - 'CMakeLists.txt'
+      - 'include/**'
+      - 'src/**'
+      - 'scripts/verify-wasm.mjs'
+      - '.github/workflows/build-wasm.yml'
   pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'include/**'
+      - 'src/**'
+      - 'scripts/verify-wasm.mjs'
+      - '.github/workflows/build-wasm.yml'
   workflow_dispatch:
 
 jobs:
@@ -11,37 +23,45 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
       - name: Setup Emscripten
         uses: mymindstorm/setup-emsdk@v14
         with:
-          version: 3.1.59
+          version: 'latest'
 
-      - name: Install build tools
+      - name: Configure & build WASM
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y ninja-build
+          emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
 
-      - name: Verify emsdk
-        run: emcc --version
+      - name: Locate econ_math.wasm
+        id: find_wasm
+        run: |
+          WASM_PATH=$(find build -name "econ_math.wasm" -type f | head -n 1)
+          if [ -z "$WASM_PATH" ]; then
+            echo "econ_math.wasm not found in build/"
+            exit 1
+          fi
+          echo "path=$WASM_PATH" >> "$GITHUB_OUTPUT"
+          echo "Found: $WASM_PATH"
 
-      - name: Configure CMake
-        run: emcmake cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Verify ABI, SIMD128, kernels & perf gate
+        env:
+          EXPECTED_ABI_VERSION: '1'
+          MIN_SIMD_BYTES: '80'
+          MAX_MATMUL_MS: '120'
+        run: node scripts/verify-wasm.mjs "${{ steps.find_wasm.outputs.path }}"
 
-      - name: Build
-        run: cmake --build build -j
-
-      - name: List build artifacts
-        run: find build -maxdepth 3 -type f \( -name "*.wasm" -o -name "*.js" -o -name "*.html" \) -print
-
-      - name: Upload WASM artifacts
+      - name: Upload wasm-build artifact
         uses: actions/upload-artifact@v4
         with:
           name: wasm-build
-          path: |
-            build/**/*.wasm
-            build/**/*.js
-            build/**/*.html
-          if-no-files-found: warn
+          path: ${{ steps.find_wasm.outputs.path }}
+          if-no-files-found: error
