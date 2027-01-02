@@ -5,17 +5,15 @@ on:
     branches: [main, master]
     paths:
       - 'CMakeLists.txt'
-      - '*.h'
-      - '*.hpp'
-      - '*.cpp'
+      - 'include/**'
+      - 'src/**'
       - 'scripts/verify-wasm.mjs'
       - '.github/workflows/build-wasm.yml'
   pull_request:
     paths:
       - 'CMakeLists.txt'
-      - '*.h'
-      - '*.hpp'
-      - '*.cpp'
+      - 'include/**'
+      - 'src/**'
       - 'scripts/verify-wasm.mjs'
       - '.github/workflows/build-wasm.yml'
   workflow_dispatch:
