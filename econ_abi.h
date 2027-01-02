@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define ECON_ABI_VERSION 1
+#define ECON_ABI_VERSION 2
 
 #ifndef ECON_EXPORT
 #  if defined(__EMSCRIPTEN__)
@@ -58,6 +58,24 @@ ECON_EXPORT void mc_bank_run(
  * out: 2 doubles -> short_sum, price_sum */
 ECON_EXPORT void mc_food_run(
     int32_t n, uint32_t seed, const double* p, double* out);
+
+/* x0: 10 doubles -> pi, g, u, r, s, t, debt, L, d, k
+ * env: 16 doubles -> oil, rev, t0, spread, tr, proc, debtRuleOn, gdp12,
+ *                    aS, aR, aT, kR, gKeep, uKeep, okun, uNatural
+ * phase: H doubles
+ * discs: H doubles
+ * weights: 6 doubles -> w_pi, w_u, w_g, target_pi, target_uN, target_g
+ * acts: n_acts * 3 doubles -> [dr, ds, dt, ...]
+ * out_best_idx: n_blk int32 -> best action index per block
+ * out_best_cost: 1 double
+ * returns 1 if a finite solution was found, 0 otherwise */
+ECON_EXPORT int32_t mpc_solve_f64(
+    int32_t H, int32_t blk,
+    const double* x0, const double* env,
+    const double* phase, const double* discs,
+    const double* weights,
+    const double* acts, int32_t n_acts,
+    int32_t* out_best_idx, double* out_best_cost);
 
 #ifdef __cplusplus
 }
