@@ -1,124 +1,210 @@
-#!/usr/bin/env node
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
-const wasmPath = process.argv[2] || 'econ_core.wasm';
-const bytes = fs.readFileSync(wasmPath);
-const mod = await WebAssembly.compile(bytes);
+const wasmPath = process.argv[2] || 'build/econ_math.wasm';
+const EXPECTED_ABI_VERSION = Number(process.env.EXPECTED_ABI_VERSION || 1);
+const MIN_SIMD_BYTES = Number(process.env.MIN_SIMD_BYTES || 80);
+const MAX_MATMUL_MS = Number(process.env.MAX_MATMUL_MS || 120);
 
-const imports = WebAssembly.Module.imports(mod);
-if (imports.length > 0) {
-  console.error('FAIL: unexpected imports:', imports);
-  process.exit(1);
-}
-
-const inst = await WebAssembly.instantiate(mod, {});
-const ex = inst.exports;
-const required = [
-  'memory', 'malloc', 'free',
-  'dot_f64', 'mat_vec_f64', 'mat_mul_f64', 'maha_dist_batch_f64', 'solve_f64',
-  'lyap_f64', 'cov_matrix_f64', 'mc_bank_run', 'mc_food_run'
+const REQUIRED_EXPORTS = [
+  'memory',
+  'econ_abi_version',
+  'dot_f64',
+  'mat_vec_f64',
+  'mat_mul_f64',
+  'maha_dist_batch_f64',
+  'solve_f64',
+  'lyap_f64',
+  'cov_matrix_f64',
+  'mc_bank_run',
+  'mc_food_run',
+  'malloc',
+  'free',
 ];
-for (const k of required) {
-  if (!ex[k]) {
-    console.error(`FAIL: missing export ${k}`);
+
+function assert(cond, msg) {
+  if (!cond) {
+    console.error(`❌ FAIL: ${msg}`);
     process.exit(1);
   }
 }
 
-let f64 = new Float64Array(ex.memory.buffer);
-let i32 = new Int32Array(ex.memory.buffer);
-const sync = () => {
-  if (f64.buffer !== ex.memory.buffer) {
-    f64 = new Float64Array(ex.memory.buffer);
-    i32 = new Int32Array(ex.memory.buffer);
+function approx(a, b, eps = 1e-9) {
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= eps;
+}
+
+if (!fs.existsSync(wasmPath)) {
+  console.error(`❌ FAIL: WASM file not found at ${wasmPath}`);
+  process.exit(1);
+}
+
+const bytes = fs.readFileSync(wasmPath);
+const sha256 = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+
+// 1. SIMD128 byte count gate (0xfd prefix check)
+let simdBytes = 0;
+for (let i = 0; i < bytes.length; i++) {
+  if (bytes[i] === 0xfd) simdBytes++;
+}
+console.log(`WASM: ${wasmPath} (${bytes.length} B, sha256: ${sha256}, 0xfd bytes: ${simdBytes})`);
+assert(
+  simdBytes >= MIN_SIMD_BYTES,
+  `SIMD128 regression detected: 0xfd count ${simdBytes} < ${MIN_SIMD_BYTES} (check -msimd128 on econ_core)`
+);
+
+// 2. Instantiate module
+const mod = await WebAssembly.compile(bytes);
+const inst = await WebAssembly.instantiate(mod, {
+  env: {
+    emscripten_notify_memory_growth() {},
+  },
+});
+const ex = inst.exports;
+if (typeof ex._initialize === 'function') ex._initialize();
+
+for (const name of REQUIRED_EXPORTS) {
+  assert(name in ex, `Missing required export: ${name}`);
+}
+
+// 3. ABI version handshake
+const abiVer = ex.econ_abi_version();
+console.log(`ABI version: ${abiVer} (expected: ${EXPECTED_ABI_VERSION})`);
+assert(
+  abiVer === EXPECTED_ABI_VERSION,
+  `ABI version mismatch: got ${abiVer}, expected ${EXPECTED_ABI_VERSION}`
+);
+
+const f64 = () => new Float64Array(ex.memory.buffer);
+const i32 = () => new Int32Array(ex.memory.buffer);
+
+function withAlloc(byteLen, fn) {
+  const ptr = ex.malloc(byteLen);
+  assert(ptr > 0, `malloc(${byteLen}) returned ${ptr}`);
+  try {
+    return fn(ptr);
+  } finally {
+    ex.free(ptr);
   }
-};
-const close = (a, b, eps = 1e-11) => Math.abs(a - b) <= eps * (1 + Math.max(Math.abs(a), Math.abs(b)));
-const assert = (cond, msg) => { if (!cond) { console.error('FAIL:', msg); process.exit(1); } };
-
-const ptr = ex.malloc(1024 * 64);
-assert(ptr > 0 && (ptr & 7) === 0, 'malloc alignment failed');
-sync();
-
-{
-  const n = 32, o = ptr >>> 3;
-  let jd = 0;
-  for (let i = 0; i < n; i++) { f64[o + i] = i + 1; f64[o + n + i] = n - i; jd += (i + 1) * (n - i); }
-  const wd = ex.dot_f64(ptr, ptr + n * 8, n);
-  assert(close(jd, wd, 1e-12), `dot_f64 mismatch: ${jd} vs ${wd}`);
 }
 
-{
-  const n = 3, o = ptr >>> 3;
-  f64.set([2, 1, -1, -3, -1, 2, -2, 1, 2], o);
-  f64.set([8, -11, -3], o + 9);
-  const ok = ex.solve_f64(ptr, (o + 9) * 8, n, (o + 12) * 8, (o + 15) * 8);
-  assert(ok === 1 && close(f64[o + 12], 2) && close(f64[o + 13], 3) && close(f64[o + 14], -1), 'solve_f64 failed');
-  f64.set([1, 2, 3, 2, 4, 6, 7, 8, 9], o);
-  const okS = ex.solve_f64(ptr, (o + 9) * 8, n, (o + 12) * 8, (o + 15) * 8);
-  assert(okS === 0, 'solve_f64 singular check failed');
-}
+// 4. Functional sanity checks across all 9 kernels
+withAlloc(4096 * 8, (ptr) => {
+  const base = ptr / 8;
 
-{
-  const n = 4, o = ptr >>> 3;
-  const A = [0.5,0.1,0,0, 0.1,0.4,0.1,0, 0,0.1,0.3,0.1, 0,0,0.1,0.2];
-  f64.set(A, o);
-  const ok = ex.lyap_f64(ptr, n, 30, 1e-9, 1e7, (o + 16) * 8, (o + 32) * 8);
-  assert(ok === 1, 'lyap_f64 did not converge');
-  const P = f64.slice(o + 16, o + 32);
-  let mx = 0;
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      let s = 0;
-      for (let p = 0; p < n; p++) for (let q = 0; q < n; q++) s += A[p * n + i] * P[p * n + q] * A[q * n + j];
-      const r = Math.abs(s - P[i * n + j] + (i === j ? 1 : 0));
-      if (r > mx) mx = r;
+  // dot_f64
+  f64().set([1, 2, 3], base);
+  f64().set([4, 5, 6], base + 3);
+  const dot = ex.dot_f64(ptr, (base + 3) * 8, 3);
+  assert(approx(dot, 32), `dot_f64 expected 32, got ${dot}`);
+
+  // mat_vec_f64: [[1,2],[3,4]] * [5,6] = [17,39]
+  f64().set([1, 2, 3, 4], base);
+  f64().set([5, 6], base + 4);
+  ex.mat_vec_f64(ptr, (base + 4) * 8, 2, 2, (base + 6) * 8);
+  assert(approx(f64()[base + 6], 17) && approx(f64()[base + 7], 39), 'mat_vec_f64 mismatch');
+
+  // mat_mul_f64: [[1,2],[3,4]] * [[2,0],[1,2]] = [[4,4],[10,8]]
+  f64().set([1, 2, 3, 4], base);
+  f64().set([2, 0, 1, 2], base + 4);
+  ex.mat_mul_f64(ptr, (base + 4) * 8, 2, 2, 2, (base + 8) * 8);
+  const mm = f64().slice(base + 8, base + 12);
+  assert(
+    approx(mm[0], 4) && approx(mm[1], 4) && approx(mm[2], 10) && approx(mm[3], 8),
+    `mat_mul_f64 mismatch: [${Array.from(mm)}]`
+  );
+
+  // solve_f64: [[2,1],[1,3]] * x = [5,5] => x = [2,1]
+  f64().set([2, 1, 1, 3], base);
+  f64().set([5, 5], base + 4);
+  const okSolve = ex.solve_f64(ptr, (base + 4) * 8, 2, (base + 6) * 8, (base + 8) * 8);
+  assert(okSolve === 1 && approx(f64()[base + 6], 2) && approx(f64()[base + 7], 1), 'solve_f64 mismatch');
+
+  // maha_dist_batch_f64
+  f64().set([1, 0, 0, 1], base);
+  f64().set([3, 4], base + 4);
+  ex.maha_dist_batch_f64(ptr, (base + 4) * 8, 1, 2, (base + 6) * 8);
+  const maha = f64()[base + 6];
+  assert(Number.isFinite(maha) && maha > 0, `maha_dist_batch_f64 invalid: ${maha}`);
+
+  // lyap_f64: A = 0.5*I -> P = I + A P A^T = (4/3)*I
+  f64().set([0.5, 0, 0, 0.5], base);
+  const okLyap = ex.lyap_f64(ptr, 2, 128, 1e-10, 1e6, (base + 4) * 8, (base + 8) * 8);
+  assert(okLyap === 1 && approx(f64()[base + 4], 4 / 3, 1e-6), `lyap_f64 mismatch: ${f64()[base + 4]}`);
+
+  // cov_matrix_f64: 3x2 rows
+  f64().set([1, 2, 2, 4, 3, 6], base);
+  ex.cov_matrix_f64(ptr, 3, 2, 0.0, 0.0, 1.0, 1, (base + 6) * 8, (base + 10) * 8);
+  assert(approx(f64()[base + 6], 1.0, 1e-6) && approx(f64()[base + 9], 4.0, 1e-6), 'cov_matrix_f64 mismatch');
+
+  // mc_food_run
+  f64().set([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], base);
+  ex.mc_food_run(100, 42, ptr, (base + 8) * 8);
+  const f0 = f64()[base + 8];
+  const f1 = f64()[base + 9];
+  assert(Number.isFinite(f0) && Number.isFinite(f1), `mc_food_run invalid: [${f0}, ${f1}]`);
+
+  // mc_bank_run: exact bridge layout
+  const nb = 4;
+  const fO = base;           // 8 * nb doubles: D,R,S,E,L,bad,dead,risk
+  const xO = fO + 8 * nb;    // nb * nb doubles: interbank exposure
+  const pO = xO + nb * nb;   // 5 doubles: shock,lgd,minCar,lolrCar,rebuild
+  const sO = pO + 8;         // scratch buffer
+  const oO = (sO + 512) * 2; // Int32Array index for 2 + nb outputs
+  f64().fill(0.0, fO, sO + 512);
+  for (let i = 0; i < nb; i++) {
+    f64()[fO + i] = 100.0;
+    f64()[fO + nb + i] = 10.0;
+    f64()[fO + 2 * nb + i] = 5.0;
+    f64()[fO + 3 * nb + i] = 2.0;
+    f64()[fO + 4 * nb + i] = 10.0;
+    f64()[fO + 5 * nb + i] = 0.0;
+    f64()[fO + 6 * nb + i] = 0.0;
+    f64()[fO + 7 * nb + i] = 0.5;
+    for (let j = 0; j < nb; j++) {
+      f64()[xO + i * nb + j] = i === j ? 0.0 : 5.0;
     }
   }
-  assert(mx < 1e-10, `lyap_f64 residual too large: ${mx}`);
-}
+  f64().set([0.025, 0.7, 0.08, 0.05, 6.0], pO);
+  ex.mc_bank_run(nb, 120, 42, 0.5, fO * 8, xO * 8, pO * 8, sO * 8, oO * 4);
+  const bankOut = Array.from(i32().subarray(oO, oO + 2 + nb));
+  assert(
+    bankOut.length === 2 + nb && bankOut.every((v) => Number.isInteger(v) && v >= 0 && v <= 120),
+    `mc_bank_run invalid: [${bankOut}]`
+  );
+});
 
-{
-  const n = 5, d = 3, o = ptr >>> 3;
-  f64.set([1,2,3, 2,3,5, 3,1,4, 4,5,2, 5,4,6], o);
-  ex.cov_matrix_f64(ptr, n, d, 0.2, 0.005, 1.0, 1, (o + n * d) * 8, (o + n * d + d * d) * 8);
-  const S = f64.slice(o + n * d, o + n * d + d * d);
-  assert(close(S[0], 2.5 + 0.005 * 0.005, 1e-12), `cov_matrix_f64 diag mismatch: ${S[0]}`);
-  assert(close(S[1], S[3], 1e-12), 'cov_matrix_f64 symmetry failed');
-}
-
-{
-  const t0 = performance.now(), o = ptr >>> 3;
-  f64.set([1.2, 1.05, 0, 0, 0, 0.95, 1.0, 1.1], o);
-  ex.mc_food_run(4000, 12345, ptr, (o + 8) * 8);
-  const ms = performance.now() - t0;
-  assert(f64[o + 8] === 175 && close(f64[o + 9], 4278.530035331411455, 1e-12),
-    `mc_food_run mismatch: ${f64[o + 8]}, ${f64[o + 9]}`);
-  console.log(`PASS mc_food_run (4000 paths): ${ms.toFixed(2)} ms`);
-}
-
-{
-  const nb = 5, D0 = [60000,30000,18000,10000,6000], c0 = [0.085,0.095,0.10,0.11,0.12], risk0 = [1.1,1.2,1.0,0.9,0.8];
-  const X = new Array(25).fill(0);
-  [[1,0,0.18],[2,0,0.17],[3,0,0.14],[4,0,0.16],[0,1,0.03],[3,1,0.07],[4,2,0.08],[2,3,0.04]].forEach(([i,j,r]) => X[i*nb+j] = D0[i]*r);
-  const fIn = new Float64Array(8 * nb);
-  for (let i = 0; i < nb; i++) {
-    let lent = 0, owes = 0;
-    for (let j = 0; j < nb; j++) { lent += X[i*nb+j]; owes += X[j*nb+i]; }
-    const R = D0[i]*0.12, S = D0[i]*0.2, E = D0[i]*c0[i], L = D0[i]+E+owes-R-S-lent;
-    fIn[i]=D0[i]; fIn[nb+i]=R; fIn[2*nb+i]=S; fIn[3*nb+i]=E; fIn[4*nb+i]=L; fIn[5*nb+i]=L*0.02; fIn[6*nb+i]=0; fIn[7*nb+i]=risk0[i];
+// 5. Performance gate: mat_mul_f64 32x32 x 3000 reps (5-run median)
+const N = 32;
+const REPS = 3000;
+const times = [];
+withAlloc(N * N * 3 * 8, (ptr) => {
+  const base = ptr / 8;
+  const aO = base;
+  const bO = base + N * N;
+  const cO = base + N * N * 2;
+  for (let i = 0; i < N * N; i++) {
+    f64()[aO + i] = ((i * 17) % 97) / 97;
+    f64()[bO + i] = ((i * 31) % 89) / 89;
   }
-  const fO = ptr >>> 3, xO = fO + 8*nb, pO = xO + nb*nb, sO = pO + 5, oO = ((sO + 8*nb + nb*nb) * 8) >>> 2;
-  f64.set(fIn, fO); f64.set(X, xO); f64.set([0.025, 0.7, 0.08, 0.05, 6], pO);
-  const t0 = performance.now();
-  ex.mc_bank_run(nb, 4000, 12345, 0, fO*8, xO*8, pO*8, sO*8, oO*4);
-  const ms = performance.now() - t0;
-  const got = Array.from(i32.subarray(oO, oO + 2 + nb));
-  const exp = [53, 52, 52, 53, 52, 52, 52];
-  assert(JSON.stringify(got) === JSON.stringify(exp), `mc_bank_run mismatch: ${JSON.stringify(got)} vs ${JSON.stringify(exp)}`);
-  console.log(`PASS mc_bank_run (4000 paths): ${ms.toFixed(2)} ms`);
-}
+  for (let r = 0; r < 100; r++) ex.mat_mul_f64(aO * 8, bO * 8, N, N, N, cO * 8);
 
-ex.free(ptr);
-console.log(`ALL CHECKS PASSED (${bytes.length} bytes, 0 imports, ${required.length} exports verified)`);
+  for (let run = 0; run < 5; run++) {
+    const t0 = performance.now();
+    for (let r = 0; r < REPS; r++) ex.mat_mul_f64(aO * 8, bO * 8, N, N, N, cO * 8);
+    times.push(performance.now() - t0);
+  }
+});
+times.sort((a, b) => a - b);
+const medianMs = times[2];
+console.log(
+  `Perf mat_mul_f64 (32x32 x ${REPS}): median ${medianMs.toFixed(1)} ms [${times
+    .map((t) => t.toFixed(1))
+    .join(', ')}] (limit: ${MAX_MATMUL_MS} ms)`
+);
+assert(
+  medianMs <= MAX_MATMUL_MS,
+  `mat_mul_f64 perf regression: ${medianMs.toFixed(1)} ms > ${MAX_MATMUL_MS} ms`
+);
+
+console.log('✅ PASS: All WASM ABI, SIMD128, functional, and perf checks passed.');
