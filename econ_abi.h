@@ -59,21 +59,15 @@ ECON_EXPORT void mc_bank_run(
 ECON_EXPORT void mc_food_run(
     int32_t n, uint32_t seed, const double* p, double* out);
 
-/* state_in: 9 doubles [pi, g, u, r, s, t, debt, L, d]
- * phase_in: H doubles [env.phase[0..H-1]]
- * params_in: 22 doubles [oil, rev, t0, spread, tr, proc, debt_rule, gdp, disc,
- *                        uN, uKeep, okun, gKeep, piTarget, gTarget,
- *                        aS, aR, aT, kR, wPi, wU, wG]
- * best_seq_out: nBlk int32 action indices in [0..26]
+/* state_in: 9 doubles -> pi, g, u, r, s, t, debt, L, d
+ * phase_in: H doubles -> env.phase[0..H-1]
+ * params_in: 22 doubles
+ * best_seq_out: nBlk int32_t action indices in [0..26]
  * best_cost_out: 1 double */
 ECON_EXPORT int32_t mpc_solve_f64(
-    int32_t H,
-    int32_t blk,
-    const double* state_in,
-    const double* phase_in,
-    const double* params_in,
-    int32_t* best_seq_out,
-    double* best_cost_out);
+    int32_t H, int32_t blk,
+    const double* state_in, const double* phase_in, const double* params_in,
+    int32_t* best_seq_out, double* best_cost_out);
 
 #ifdef __cplusplus
 }
