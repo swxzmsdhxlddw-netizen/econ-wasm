@@ -59,23 +59,20 @@ ECON_EXPORT void mc_bank_run(
 ECON_EXPORT void mc_food_run(
     int32_t n, uint32_t seed, const double* p, double* out);
 
-/* x0: 10 doubles -> pi, g, u, r, s, t, debt, L, d, k
- * env: 16 doubles -> oil, rev, t0, spread, tr, proc, debtRuleOn, gdp12,
- *                    aS, aR, aT, kR, gKeep, uKeep, okun, uNatural
+/* x0: 9 doubles -> pi, g, u, r, s, t, debt, L, d
+ * env: 20 doubles ->
+ *   [0] oil, [1] rev, [2] t0, [3] spread, [4] tr(0/1), [5] proc(0/1),
+ *   [6] debtRule(0/1), [7] gdp, [8] disc, [9] target_pi, [10] target_u, [11] target_g,
+ *   [12] w_pi, [13] w_u, [14] w_g, [15] aS, [16] aR, [17] aT, [18] kR, [19] gKeep
+ * env2: 2 doubles -> [0] uKeep, [1] okun
  * phase: H doubles
- * discs: H doubles
- * weights: 6 doubles -> w_pi, w_u, w_g, target_pi, target_uN, target_g
- * acts: n_acts * 3 doubles -> [dr, ds, dt, ...]
- * out_best_idx: n_blk int32 -> best action index per block
- * out_best_cost: 1 double
- * returns 1 if a finite solution was found, 0 otherwise */
+ * outSeq: nBlk * 3 doubles -> best [dr, ds, dt] per block
+ * outCost: 1 double -> best total cost
+ * return: 1 if found, 0 otherwise */
 ECON_EXPORT int32_t mpc_solve_f64(
     int32_t H, int32_t blk,
-    const double* x0, const double* env,
-    const double* phase, const double* discs,
-    const double* weights,
-    const double* acts, int32_t n_acts,
-    int32_t* out_best_idx, double* out_best_cost);
+    const double* x0, const double* env, const double* env2, const double* phase,
+    double* outSeq, double* outCost);
 
 #ifdef __cplusplus
 }
